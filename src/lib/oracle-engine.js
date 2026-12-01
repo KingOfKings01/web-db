@@ -1107,12 +1107,139 @@ export class OracleDatabase {
     return this.formatCurrentDate(d);
   }
 
+  parseDateWithFormat(str, fmt) {
+    const cleanStr = String(str).trim();
+    const cleanFmt = String(fmt).trim().toUpperCase();
+    if (!cleanStr || !cleanFmt) return null;
+
+    const monthsShort = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+    const monthsFull = {
+      JANUARY: 1, FEBRUARY: 2, MARCH: 3, APRIL: 4, MAY: 5, JUNE: 6,
+      JULY: 7, AUGUST: 8, SEPTEMBER: 9, OCTOBER: 10, NOVEMBER: 11, DECEMBER: 12
+    };
+
+    const tokenRegex = /(YYYY|RRRR|YY|RR|MONTH|MON|MM|DD|HH24|HH12|HH|MI|SS|AM|PM|\s+|[-/.,:]+)/gi;
+    const captureTokens = [];
+    let regexPattern = '^';
+    let lastIdx = 0;
+    let m;
+
+    while ((m = tokenRegex.exec(cleanFmt)) !== null) {
+      if (m.index > lastIdx) {
+        regexPattern += cleanFmt.slice(lastIdx, m.index).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      }
+      const tok = m[0].toUpperCase();
+      if (tok === 'YYYY' || tok === 'RRRR') {
+        captureTokens.push('YYYY');
+        regexPattern += '(\\d{4})';
+      } else if (tok === 'YY' || tok === 'RR') {
+        captureTokens.push('YY');
+        regexPattern += '(\\d{2})';
+      } else if (tok === 'MONTH') {
+        captureTokens.push('MONTH');
+        regexPattern += '([A-Za-z]+)';
+      } else if (tok === 'MON') {
+        captureTokens.push('MON');
+        regexPattern += '([A-Za-z]{3})';
+      } else if (tok === 'MM' || tok === 'DD' || tok === 'HH24' || tok === 'HH12' || tok === 'HH' || tok === 'MI' || tok === 'SS') {
+        captureTokens.push(tok);
+        regexPattern += '(\\d{1,2})';
+      } else if (tok === 'AM' || tok === 'PM') {
+        captureTokens.push('AMPM');
+        regexPattern += '(AM|PM)';
+      } else if (/^\s+$/.test(tok)) {
+        regexPattern += '\\s+';
+      } else if (/^[-/.]$/.test(tok)) {
+        regexPattern += '[-/.]';
+      } else {
+        regexPattern += tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      }
+      lastIdx = m.index + m[0].length;
+    }
+
+    if (lastIdx < cleanFmt.length) {
+      regexPattern += cleanFmt.slice(lastIdx).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    regexPattern += '$';
+
+    const match = cleanStr.match(new RegExp(regexPattern, 'i'));
+    if (!match) {
+      throw new OracleError('ORA-01861', 'literal does not match format string');
+    }
+
+    const now = this.getStatementNow();
+    let year = now.getFullYear();
+    let month = now.getMonth() + 1;
+    let day = 1;
+    let hh = 0;
+    let mm = 0;
+    let ss = 0;
+    let ampm = null;
+    let hasHour24 = false;
+
+    for (let i = 0; i < captureTokens.length; i++) {
+      const tok = captureTokens[i];
+      const val = match[i + 1];
+      if (tok === 'YYYY') {
+        year = parseInt(val, 10);
+      } else if (tok === 'YY') {
+        const y = parseInt(val, 10);
+        year = y < 50 ? 2000 + y : 1900 + y;
+      } else if (tok === 'MM') {
+        month = parseInt(val, 10);
+      } else if (tok === 'MON') {
+        const mNum = monthsShort[val.toUpperCase()];
+        if (!mNum) throw new OracleError('ORA-01843', 'not a valid month');
+        month = mNum;
+      } else if (tok === 'MONTH') {
+        const mNum = monthsFull[val.toUpperCase()] || monthsShort[val.toUpperCase()];
+        if (!mNum) throw new OracleError('ORA-01843', 'not a valid month');
+        month = mNum;
+      } else if (tok === 'DD') {
+        day = parseInt(val, 10);
+      } else if (tok === 'HH24') {
+        hasHour24 = true;
+        hh = parseInt(val, 10);
+      } else if (tok === 'HH12' || tok === 'HH') {
+        hh = parseInt(val, 10);
+      } else if (tok === 'MI') {
+        mm = parseInt(val, 10);
+      } else if (tok === 'SS') {
+        ss = parseInt(val, 10);
+      } else if (tok === 'AMPM') {
+        ampm = val.toUpperCase();
+      }
+    }
+
+    if (month < 1 || month > 12) {
+      throw new OracleError('ORA-01843', 'not a valid month');
+    }
+    if (day < 1 || day > 31) {
+      throw new OracleError('ORA-01847', 'day of month must be between 1 and last day of month');
+    }
+    if (ampm === 'PM' && !hasHour24 && hh < 12) hh += 12;
+    if (ampm === 'AM' && !hasHour24 && hh === 12) hh = 0;
+    if (hh < 0 || hh > 23) throw new OracleError('ORA-01850', 'hour must be between 0 and 23');
+    if (mm < 0 || mm > 59) throw new OracleError('ORA-01851', 'minutes must be between 0 and 59');
+    if (ss < 0 || ss > 59) throw new OracleError('ORA-01852', 'seconds must be between 0 and 59');
+
+    const resultDate = new Date(year, month - 1, day, hh, mm, ss);
+    if (resultDate.getFullYear() !== year || resultDate.getMonth() !== month - 1 || resultDate.getDate() !== day) {
+      throw new OracleError('ORA-01839', 'date not valid for month specified');
+    }
+    return resultDate;
+  }
+
   parseOracleDate(val, fmt = null) {
     if (val === null || val === undefined || val === '') return null;
     if (val instanceof Date) return isNaN(val.getTime()) ? null : new Date(val.getTime());
     const str = String(val).trim();
     if (!str) return null;
     if (/^(sysdate|current_date)$/i.test(str)) return this.getStatementNow();
+
+    if (fmt) {
+      return this.parseDateWithFormat(str, fmt);
+    }
 
     const months = { JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11 };
 
@@ -1141,25 +1268,6 @@ export class OracleDatabase {
       const mm = iso[5] ? parseInt(iso[5], 10) : 0;
       const ss = iso[6] ? parseInt(iso[6], 10) : 0;
       return new Date(parseInt(iso[1], 10), parseInt(iso[2], 10) - 1, parseInt(iso[3], 10), hh, mm, ss);
-    }
-
-    // Numeric DD-MM-YYYY / DD/MM/YYYY or MM-DD-YYYY / MM/DD/YYYY when format mask is given
-    const numDate = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
-    if (numDate) {
-      const p1 = parseInt(numDate[1], 10);
-      const p2 = parseInt(numDate[2], 10);
-      let year = parseInt(numDate[3], 10);
-      if (numDate[3].length <= 2) year += year < 50 ? 2000 : 1900;
-      const hh = numDate[4] ? parseInt(numDate[4], 10) : 0;
-      const mm = numDate[5] ? parseInt(numDate[5], 10) : 0;
-      const ss = numDate[6] ? parseInt(numDate[6], 10) : 0;
-      const upperFmt = (fmt || '').toUpperCase();
-      const mmFirst = upperFmt.indexOf('MM') !== -1 && (upperFmt.indexOf('DD') === -1 || upperFmt.indexOf('MM') < upperFmt.indexOf('DD'));
-      const month = (mmFirst ? p1 : p2) - 1;
-      const day = mmFirst ? p2 : p1;
-      if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
-        return new Date(year, month, day, hh, mm, ss);
-      }
     }
 
     // Do not treat plain numbers as dates

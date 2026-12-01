@@ -985,6 +985,40 @@ const dateColRes = db.executeScript("SELECT joined + 7 AS plus_week, NEXT_DAY(jo
 assertTest("DATE column arithmetic and NEXT_DAY work on table columns", dateColRes[0].rows[0].PLUS_WEEK === '08-DEC-26' && dateColRes[0].rows[0].NEXT_MON === '07-DEC-26');
 db.executeScript("DROP TABLE DateColArithTest;");
 
+// 22. TO_DATE format-mask adherence
+const toDateFmt = db.executeScript(`
+  SELECT
+    TO_DATE('01-01-2027', 'DD-MM-YYYY') AS d1,
+    TO_DATE('01-02-2027', 'DD-MM-YYYY') AS d2,
+    TO_DATE('01-02-2027', 'MM-DD-YYYY') AS d3,
+    TO_DATE('15-01-2027', 'DD-MM-YYYY') AS d4,
+    TO_DATE('2027-15-01', 'YYYY-DD-MM') AS d5,
+    TO_DATE('20270215', 'YYYYMMDD') AS d6,
+    TO_DATE('01/02/2027 14:30:00', 'DD/MM/YYYY HH24:MI:SS') AS d7,
+    TO_DATE('01-FEBRUARY-2027', 'DD-MONTH-YYYY') AS d8,
+    TO_CHAR(TO_DATE('01-02-2027', 'DD-MM-YYYY'), 'DD-MM-YYYY') AS d9
+  FROM Dual;
+`);
+const tdf = toDateFmt[0].rows[0];
+assertTest("TO_DATE('01-01-2027', 'DD-MM-YYYY') returns 01-JAN-27", tdf.D1 === '01-JAN-27');
+assertTest("TO_DATE('01-02-2027', 'DD-MM-YYYY') parses as 01-FEB-27 (not Jan 2)", tdf.D2 === '01-FEB-27');
+assertTest("TO_DATE('01-02-2027', 'MM-DD-YYYY') parses as 02-JAN-27", tdf.D3 === '02-JAN-27');
+assertTest("TO_DATE('15-01-2027', 'DD-MM-YYYY') parses day > 12 as 15-JAN-27", tdf.D4 === '15-JAN-27');
+assertTest("TO_DATE('2027-15-01', 'YYYY-DD-MM') obeys YYYY-DD-MM mask -> 15-JAN-27", tdf.D5 === '15-JAN-27');
+assertTest("TO_DATE('20270215', 'YYYYMMDD') parses compact mask -> 15-FEB-27", tdf.D6 === '15-FEB-27');
+assertTest("TO_DATE with HH24:MI:SS preserves time -> 01-FEB-27 14:30:00", tdf.D7 === '01-FEB-27 14:30:00');
+assertTest("TO_DATE with MONTH full name -> 01-FEB-27", tdf.D8 === '01-FEB-27');
+assertTest("TO_CHAR(TO_DATE('01-02-2027', 'DD-MM-YYYY'), 'DD-MM-YYYY') roundtrips '01-02-2027'", tdf.D9 === '01-02-2027');
+
+const toDateBadMonth = db.executeScript("SELECT TO_DATE('15-01-2027', 'MM-DD-YYYY') FROM Dual;");
+assertTest("TO_DATE('15-01-2027', 'MM-DD-YYYY') throws ORA-01843 (invalid month)", toDateBadMonth[0].type === 'ERROR' && toDateBadMonth[0].error.code === 'ORA-01843');
+
+const toDateBadDay = db.executeScript("SELECT TO_DATE('31-02-2027', 'DD-MM-YYYY') FROM Dual;");
+assertTest("TO_DATE('31-02-2027', 'DD-MM-YYYY') throws ORA-01839 (invalid day for month)", toDateBadDay[0].type === 'ERROR' && toDateBadDay[0].error.code === 'ORA-01839');
+
+const toDateMismatch = db.executeScript("SELECT TO_DATE('2027-01-01', 'DD-MM-YYYY') FROM Dual;");
+assertTest("TO_DATE('2027-01-01', 'DD-MM-YYYY') throws ORA-01861 (literal does not match format)", toDateMismatch[0].type === 'ERROR' && toDateMismatch[0].error.code === 'ORA-01861');
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
