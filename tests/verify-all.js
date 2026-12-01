@@ -922,6 +922,69 @@ assertTest("COUNT on strings succeeds (2)", countStrOk[0].rows[0]['COUNT(SUBJECT
 
 db.executeScript("DROP TABLE StudentAggTest;");
 
+// 21. NEXT_DAY and Date Arithmetic (including fractional hours like SYSDATE + (6/24))
+const nextDaySys = db.executeScript("SELECT NEXT_DAY(SYSDATE, 'MONDAY') AS nm, NEXT_DAY(SYSDATE, 'MON') AS nm_abbr FROM Dual;");
+assertTest("SELECT NEXT_DAY(SYSDATE, 'MONDAY') succeeds", nextDaySys[0].type === 'SELECT' && /^\d{2}-[A-Z]{3}-\d{2}$/.test(nextDaySys[0].rows[0].NM));
+assertTest("SELECT NEXT_DAY(SYSDATE, 'MON') matches full day name", nextDaySys[0].rows[0].NM === nextDaySys[0].rows[0].NM_ABBR);
+
+const nextDayFixed = db.executeScript(`
+  SELECT
+    NEXT_DAY('01-DEC-26', 'MONDAY') AS next_mon,
+    NEXT_DAY('01-DEC-26', 'TUESDAY') AS next_tue,
+    NEXT_DAY('01-DEC-26', 'WEDNESDAY') AS next_wed,
+    NEXT_DAY(TO_DATE('2026-12-01', 'YYYY-MM-DD'), 'FRI') AS next_fri
+  FROM Dual;
+`);
+const ndf = nextDayFixed[0].rows[0];
+assertTest("NEXT_DAY('01-DEC-26', 'MONDAY') returns 07-DEC-26", ndf.NEXT_MON === '07-DEC-26');
+assertTest("NEXT_DAY('01-DEC-26', 'TUESDAY') advances 7 days to 08-DEC-26", ndf.NEXT_TUE === '08-DEC-26');
+assertTest("NEXT_DAY('01-DEC-26', 'WEDNESDAY') returns 02-DEC-26", ndf.NEXT_WED === '02-DEC-26');
+assertTest("NEXT_DAY(TO_DATE('2026-12-01', 'YYYY-MM-DD'), 'FRI') returns 04-DEC-26", ndf.NEXT_FRI === '04-DEC-26');
+
+const nextDayNulls = db.executeScript("SELECT NEXT_DAY(NULL, 'MONDAY') AS r1, NEXT_DAY(SYSDATE, NULL) AS r2 FROM Dual;");
+assertTest("NEXT_DAY returns NULL when either argument is NULL", nextDayNulls[0].rows[0].R1 === null && nextDayNulls[0].rows[0].R2 === null);
+
+const nextDayBadDay = db.executeScript("SELECT NEXT_DAY(SYSDATE, 'FUNDAY') FROM Dual;");
+assertTest("NEXT_DAY with invalid day name throws ORA-01846", nextDayBadDay[0].type === 'ERROR' && nextDayBadDay[0].error.code === 'ORA-01846');
+
+const sixHoursLater = db.executeScript("SELECT (SYSDATE + (6/24)) AS six_hours_later FROM Dual;");
+assertTest("SELECT (SYSDATE + (6/24)) AS six_hours_later succeeds with timestamp", sixHoursLater[0].type === 'SELECT' && /^\d{2}-[A-Z]{3}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(sixHoursLater[0].rows[0].SIX_HOURS_LATER));
+
+const dateArithComplex = db.executeScript(`
+  SELECT
+    ((SYSDATE + (6/24)) - SYSDATE) * 24 AS diff_hours,
+    (SYSDATE + 1) - SYSDATE AS one_day,
+    (6/24) + SYSDATE AS commuted_hours,
+    SYSDATE - (6/24) AS six_hours_ago,
+    NEXT_DAY('01-DEC-26', 'MONDAY') + 7 AS two_mondays,
+    TO_CHAR(NEXT_DAY('01-DEC-26', 'MONDAY'), 'YYYY-MM-DD DAY') AS next_mon_fmt
+  FROM Dual;
+`);
+const dac = dateArithComplex[0].rows[0];
+assertTest("((SYSDATE + (6/24)) - SYSDATE) * 24 equals 6", dac.DIFF_HOURS === 6);
+assertTest("(SYSDATE + 1) - SYSDATE equals 1", dac.ONE_DAY === 1);
+assertTest("(6/24) + SYSDATE returns formatted datetime", /^\d{2}-[A-Z]{3}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(dac.COMMUTED_HOURS));
+assertTest("SYSDATE - (6/24) returns formatted datetime", /^\d{2}-[A-Z]{3}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(dac.SIX_HOURS_AGO));
+assertTest("NEXT_DAY('01-DEC-26', 'MONDAY') + 7 returns 14-DEC-26", dac.TWO_MONDAYS === '14-DEC-26');
+assertTest("TO_CHAR(NEXT_DAY(...), 'YYYY-MM-DD DAY') formats '2026-12-07 MONDAY'", dac.NEXT_MON_FMT === '2026-12-07 MONDAY');
+
+const datePlusDateErr = db.executeScript("SELECT SYSDATE + SYSDATE FROM Dual;");
+assertTest("SYSDATE + SYSDATE throws ORA-00975", datePlusDateErr[0].type === 'ERROR' && datePlusDateErr[0].error.code === 'ORA-00975');
+
+const numMinusDateErr = db.executeScript("SELECT 10 - SYSDATE FROM Dual;");
+assertTest("10 - SYSDATE throws ORA-00932", numMinusDateErr[0].type === 'ERROR' && numMinusDateErr[0].error.code === 'ORA-00932');
+
+const datePlusStrErr = db.executeScript("SELECT SYSDATE + 'abc' FROM Dual;");
+assertTest("SYSDATE + 'abc' throws ORA-01722", datePlusStrErr[0].type === 'ERROR' && datePlusStrErr[0].error.code === 'ORA-01722');
+
+db.executeScript(`
+  CREATE TABLE DateColArithTest (id NUMBER, joined DATE);
+  INSERT INTO DateColArithTest VALUES (1, '01-DEC-26');
+`);
+const dateColRes = db.executeScript("SELECT joined + 7 AS plus_week, NEXT_DAY(joined, 'MONDAY') AS next_mon FROM DateColArithTest;");
+assertTest("DATE column arithmetic and NEXT_DAY work on table columns", dateColRes[0].rows[0].PLUS_WEEK === '08-DEC-26' && dateColRes[0].rows[0].NEXT_MON === '07-DEC-26');
+db.executeScript("DROP TABLE DateColArithTest;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

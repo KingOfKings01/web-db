@@ -1107,48 +1107,103 @@ export class OracleDatabase {
     return this.formatCurrentDate(d);
   }
 
-  parseOracleDate(val) {
-    if (!val) return null;
-    if (val instanceof Date) return val;
+  parseOracleDate(val, fmt = null) {
+    if (val === null || val === undefined || val === '') return null;
+    if (val instanceof Date) return isNaN(val.getTime()) ? null : new Date(val.getTime());
     const str = String(val).trim();
-    if (/^(sysdate|current_date)$/i.test(str)) return new Date();
+    if (!str) return null;
+    if (/^(sysdate|current_date)$/i.test(str)) return this.getStatementNow();
+
     const months = { JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11 };
-    const dMonY = str.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})/);
+
+    // DD-MON-YY(YY) with optional HH:MM(:SS)? or HH.MM.SS(.ffffff)? (AM|PM)?
+    const dMonY = str.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})(?:\s+(\d{1,2})[:.](\d{2})(?:[:.](\d{2})(?:\.\d+)?)?(?:\s*(AM|PM))?(?:\s*[+-]\d{2}:\d{2})?)?$/i);
     if (dMonY) {
       const day = parseInt(dMonY[1], 10);
       const monStr = dMonY[2].toUpperCase();
       let year = parseInt(dMonY[3], 10);
-      if (year < 100) year += year < 50 ? 2000 : 1900;
+      if (dMonY[3].length <= 2) year += year < 50 ? 2000 : 1900;
+      let hh = dMonY[4] ? parseInt(dMonY[4], 10) : 0;
+      const mm = dMonY[5] ? parseInt(dMonY[5], 10) : 0;
+      const ss = dMonY[6] ? parseInt(dMonY[6], 10) : 0;
+      const ampm = dMonY[7] ? dMonY[7].toUpperCase() : null;
+      if (ampm === 'PM' && hh < 12) hh += 12;
+      if (ampm === 'AM' && hh === 12) hh = 0;
       if (months[monStr] !== undefined) {
-        return new Date(year, months[monStr], day);
+        return new Date(year, months[monStr], day, hh, mm, ss);
       }
     }
-    const iso = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+
+    // ISO YYYY-MM-DD with optional HH:MM(:SS)?
+    const iso = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
     if (iso) {
-      return new Date(parseInt(iso[1], 10), parseInt(iso[2], 10) - 1, parseInt(iso[3], 10));
+      const hh = iso[4] ? parseInt(iso[4], 10) : 0;
+      const mm = iso[5] ? parseInt(iso[5], 10) : 0;
+      const ss = iso[6] ? parseInt(iso[6], 10) : 0;
+      return new Date(parseInt(iso[1], 10), parseInt(iso[2], 10) - 1, parseInt(iso[3], 10), hh, mm, ss);
     }
+
+    // Numeric DD-MM-YYYY / DD/MM/YYYY or MM-DD-YYYY / MM/DD/YYYY when format mask is given
+    const numDate = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+    if (numDate) {
+      const p1 = parseInt(numDate[1], 10);
+      const p2 = parseInt(numDate[2], 10);
+      let year = parseInt(numDate[3], 10);
+      if (numDate[3].length <= 2) year += year < 50 ? 2000 : 1900;
+      const hh = numDate[4] ? parseInt(numDate[4], 10) : 0;
+      const mm = numDate[5] ? parseInt(numDate[5], 10) : 0;
+      const ss = numDate[6] ? parseInt(numDate[6], 10) : 0;
+      const upperFmt = (fmt || '').toUpperCase();
+      const mmFirst = upperFmt.indexOf('MM') !== -1 && (upperFmt.indexOf('DD') === -1 || upperFmt.indexOf('MM') < upperFmt.indexOf('DD'));
+      const month = (mmFirst ? p1 : p2) - 1;
+      const day = mmFirst ? p2 : p1;
+      if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+        return new Date(year, month, day, hh, mm, ss);
+      }
+    }
+
+    // Do not treat plain numbers as dates
+    if (/^-?\d+(\.\d+)?$/.test(str)) return null;
+
     const d = new Date(str);
-    return isNaN(d.getTime()) ? new Date() : d;
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  hasTimeComponent(val) {
+    if (!val) return false;
+    const str = String(val).trim();
+    return /\d{1,2}[:.]\d{2}/.test(str);
+  }
+
+  getStatementNow() {
+    return this._queryNow ? new Date(this._queryNow.getTime()) : new Date();
   }
 
   formatDateWithOraclePattern(val, fmt) {
-    const d = this.parseOracleDate(val) || new Date();
+    const d = this.parseOracleDate(val) || this.getStatementNow();
     const monthsShort = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
     const monthsFull = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
-    let res = fmt;
-    res = res.replace(/YYYY/g, String(d.getFullYear()));
-    res = res.replace(/YY/g, String(d.getFullYear()).slice(-2));
-    res = res.replace(/MONTH/g, monthsFull[d.getMonth()]);
-    res = res.replace(/MON/g, monthsShort[d.getMonth()]);
-    res = res.replace(/MM/g, String(d.getMonth() + 1).padStart(2, '0'));
-    res = res.replace(/DD/g, String(d.getDate()).padStart(2, '0'));
-    res = res.replace(/HH24/g, String(d.getHours()).padStart(2, '0'));
-    let h12 = d.getHours() % 12 || 12;
-    res = res.replace(/HH12|HH/g, String(h12).padStart(2, '0'));
-    res = res.replace(/MI/g, String(d.getMinutes()).padStart(2, '0'));
-    res = res.replace(/SS/g, String(d.getSeconds()).padStart(2, '0'));
-    res = res.replace(/AM|PM/g, d.getHours() >= 12 ? 'PM' : 'AM');
-    return res;
+    const daysShort = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+    const daysFull = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+    const h12 = d.getHours() % 12 || 12;
+    const tokenMap = {
+      YYYY: String(d.getFullYear()),
+      YY: String(d.getFullYear()).slice(-2),
+      MONTH: monthsFull[d.getMonth()],
+      MON: monthsShort[d.getMonth()],
+      MM: String(d.getMonth() + 1).padStart(2, '0'),
+      DD: String(d.getDate()).padStart(2, '0'),
+      DAY: daysFull[d.getDay()],
+      DY: daysShort[d.getDay()],
+      HH24: String(d.getHours()).padStart(2, '0'),
+      HH12: String(h12).padStart(2, '0'),
+      HH: String(h12).padStart(2, '0'),
+      MI: String(d.getMinutes()).padStart(2, '0'),
+      SS: String(d.getSeconds()).padStart(2, '0'),
+      AM: d.getHours() >= 12 ? 'PM' : 'AM',
+      PM: d.getHours() >= 12 ? 'PM' : 'AM'
+    };
+    return fmt.replace(/(YYYY|YY|MONTH|MON|MM|DD|DAY|DY|HH24|HH12|HH|MI|SS|AM|PM)/g, tok => tokenMap[tok] ?? tok);
   }
 
   /**
@@ -1261,45 +1316,51 @@ export class OracleDatabase {
     }
 
     const firstWord = firstWordMatch[1].toUpperCase();
+    const prevQueryNow = this._queryNow;
+    if (!prevQueryNow) this._queryNow = new Date();
 
-    switch (firstWord) {
-      case 'SELECT':
-      case 'WITH':
-        return this.execSelect(trimmed);
-      case 'INSERT':
-        return this.execInsert(trimmed);
-      case 'UPDATE':
-        return this.execUpdate(trimmed);
-      case 'DELETE':
-        return this.execDelete(trimmed);
-      case 'CREATE':
-        return this.execCreate(trimmed);
-      case 'DROP':
-        return this.execDrop(trimmed);
-      case 'TRUNCATE':
-        return this.execTruncate(trimmed);
-      case 'ALTER':
-        return this.execAlter(trimmed);
-      case 'DESC':
-      case 'DESCRIBE':
-        return this.execDescribe(trimmed);
-      case 'SHOW':
-        return this.execShow(trimmed);
-      case 'CONN':
-      case 'CONNECT':
-        return this.execConnect(trimmed);
-      case 'DISCONNECT':
-        return this.execDisconnect(trimmed);
-      case 'GRANT':
-        return this.execGrant(trimmed);
-      case 'REVOKE':
-        return this.execRevoke(trimmed);
-      case 'COMMIT':
-        return { type: 'DML', command: trimmed, message: 'Commit complete.' };
-      case 'ROLLBACK':
-        return { type: 'DML', command: trimmed, message: 'Rollback complete.' };
-      default:
-        throw new OracleError('ORA-00900', `invalid SQL statement: '${firstWord}' not recognized`);
+    try {
+      switch (firstWord) {
+        case 'SELECT':
+        case 'WITH':
+          return this.execSelect(trimmed);
+        case 'INSERT':
+          return this.execInsert(trimmed);
+        case 'UPDATE':
+          return this.execUpdate(trimmed);
+        case 'DELETE':
+          return this.execDelete(trimmed);
+        case 'CREATE':
+          return this.execCreate(trimmed);
+        case 'DROP':
+          return this.execDrop(trimmed);
+        case 'TRUNCATE':
+          return this.execTruncate(trimmed);
+        case 'ALTER':
+          return this.execAlter(trimmed);
+        case 'DESC':
+        case 'DESCRIBE':
+          return this.execDescribe(trimmed);
+        case 'SHOW':
+          return this.execShow(trimmed);
+        case 'CONN':
+        case 'CONNECT':
+          return this.execConnect(trimmed);
+        case 'DISCONNECT':
+          return this.execDisconnect(trimmed);
+        case 'GRANT':
+          return this.execGrant(trimmed);
+        case 'REVOKE':
+          return this.execRevoke(trimmed);
+        case 'COMMIT':
+          return { type: 'DML', command: trimmed, message: 'Commit complete.' };
+        case 'ROLLBACK':
+          return { type: 'DML', command: trimmed, message: 'Rollback complete.' };
+        default:
+          throw new OracleError('ORA-00900', `invalid SQL statement: '${firstWord}' not recognized`);
+      }
+    } finally {
+      this._queryNow = prevQueryNow;
     }
   }
 
@@ -3359,7 +3420,7 @@ export class OracleDatabase {
     for (const word of wordMatches) {
       const up = word.toUpperCase();
       if (/^(AND|OR|NOT|IS|NULL|LIKE|IN|BETWEEN|ESCAPE|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END)$/i.test(up)) continue;
-      if (/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|NVL|DECODE|TO_CHAR|TO_DATE)$/i.test(up)) continue;
+      if (/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|NVL|DECODE|TO_CHAR|TO_DATE|NEXT_DAY|ADD_MONTHS|LAST_DAY|MONTHS_BETWEEN|EXTRACT|SYSDATE|CURRENT_DATE)$/i.test(up)) continue;
 
       if (upperGroupCols.has(up) || upperProjectedKeys.has(up)) {
         continue;
@@ -3381,16 +3442,209 @@ export class OracleDatabase {
     return this.evaluateWhereCondition(evalRow, cond);
   }
 
-  evaluateExpression(expr, row) {
-    const trimmed = expr.trim();
+  splitTopLevelConcat(str) {
+    const parts = [];
+    let current = '';
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
 
-    // Strip redundant outer matching parentheses around expressions
-    if (trimmed.startsWith('(') && trimmed.endsWith(')') && !/^(COUNT|SUM|AVG|MIN|MAX|NVL|DECODE|UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|SYS_CONTEXT)\s*\(/i.test(trimmed) && !/^\(\s*SELECT\b/i.test(trimmed)) {
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "'" && !inDouble) {
+        current += ch;
+        if (inSingle && str[i + 1] === "'") {
+          current += str[i + 1];
+          i++;
+        } else {
+          inSingle = !inSingle;
+        }
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        current += ch;
+        continue;
+      }
+      if (!inSingle && !inDouble) {
+        if (ch === '(') depth++;
+        else if (ch === ')' && depth > 0) depth--;
+        else if (depth === 0 && ch === '|' && str[i + 1] === '|') {
+          parts.push(current.trim());
+          current = '';
+          i++;
+          continue;
+        }
+      }
+      current += ch;
+    }
+    parts.push(current.trim());
+    return parts;
+  }
+
+  splitTopLevelBinaryOp(str, opChars) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let lastMatch = null;
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && str[i + 1] === "'") i++;
+        else inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+
+      if (ch === '(') {
+        depth++;
+        continue;
+      }
+      if (ch === ')') {
+        if (depth > 0) depth--;
+        continue;
+      }
+
+      if (depth === 0 && opChars.includes(ch)) {
+        // Look back to nearest non-whitespace character
+        let j = i - 1;
+        while (j >= 0 && /\s/.test(str[j])) j--;
+        if (j < 0) continue; // leading unary + or -
+
+        const prevCh = str[j];
+        if (['+', '-', '*', '/', '(', ',', '=', '<', '>', '|', '!'].includes(prevCh)) {
+          continue; // unary operator after another operator
+        }
+
+        // Ignore scientific notation e.g. 1e-5 or 1E+5
+        if ((ch === '+' || ch === '-') && (prevCh === 'e' || prevCh === 'E') && j > 0 && /\d/.test(str[j - 1])) {
+          continue;
+        }
+
+        // Ignore trailing SQL keyword directly before unary +/-
+        const before = str.slice(0, j + 1);
+        if (/\b(?:CASE|WHEN|THEN|ELSE|AND|OR|NOT)$/i.test(before)) {
+          continue;
+        }
+
+        lastMatch = {
+          left: str.slice(0, i).trim(),
+          op: ch,
+          right: str.slice(i + 1).trim()
+        };
+      }
+    }
+    return lastMatch;
+  }
+
+  parseSingleFunctionCall(trimmed) {
+    const match = trimmed.match(/^([a-zA-Z_][a-zA-Z0-9_$#]*)\s*\(/);
+    if (!match) return null;
+    const openIdx = trimmed.indexOf('(');
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+
+    for (let i = openIdx; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && trimmed[i + 1] === "'") i++;
+        else inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          if (i === trimmed.length - 1) {
+            return {
+              fn: match[1].toUpperCase(),
+              argsStr: trimmed.slice(openIdx + 1, i)
+            };
+          }
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  resolveNextDay(dateObj, dayInput) {
+    const dayNames = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+    const targetStr = String(dayInput).trim().toUpperCase();
+    let targetDow = -1;
+
+    if (/^[1-7]$/.test(targetStr)) {
+      targetDow = parseInt(targetStr, 10) - 1;
+    } else if (targetStr.length >= 3) {
+      targetDow = dayNames.findIndex(name => name.startsWith(targetStr));
+    }
+
+    if (targetDow === -1) {
+      throw new OracleError('ORA-01846', 'not a valid day of the week');
+    }
+
+    const currentDow = dateObj.getDay();
+    let diff = (targetDow - currentDow + 7) % 7;
+    if (diff === 0) diff = 7;
+
+    const resultDate = new Date(dateObj.getTime());
+    resultDate.setDate(resultDate.getDate() + diff);
+    return resultDate;
+  }
+
+  toOracleNumber(val) {
+    if (typeof val === 'number') {
+      if (isNaN(val)) throw new OracleError('ORA-01722', 'invalid number');
+      return val;
+    }
+    if (typeof val === 'boolean') return val ? 1 : 0;
+    const str = String(val).trim();
+    if (!str || isNaN(Number(str))) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+    return Number(str);
+  }
+
+  evaluateExpression(expr, row) {
+    return this.evaluateExpressionWithMeta(expr, row).value;
+  }
+
+  evaluateExpressionWithMeta(expr, row) {
+    const meta = (value, isDate = false, dateObj = null, hasTime = false) => ({ value, isDate, dateObj, hasTime });
+    const trimmed = String(expr ?? '').trim();
+    if (!trimmed) return meta(trimmed);
+
+    // Strip redundant outer matching parentheses around expressions (quote-aware)
+    if (trimmed.startsWith('(') && trimmed.endsWith(')') && !/^\(\s*SELECT\b/i.test(trimmed)) {
       let depth = 0;
+      let inSingle = false;
+      let inDouble = false;
       let matchedOuter = true;
       for (let i = 0; i < trimmed.length - 1; i++) {
-        if (trimmed[i] === '(') depth++;
-        else if (trimmed[i] === ')') {
+        const ch = trimmed[i];
+        if (ch === "'" && !inDouble) {
+          if (inSingle && trimmed[i + 1] === "'") i++;
+          else inSingle = !inSingle;
+          continue;
+        }
+        if (ch === '"' && !inSingle) {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (inSingle || inDouble) continue;
+        if (ch === '(') depth++;
+        else if (ch === ')') {
           depth--;
           if (depth === 0) {
             matchedOuter = false;
@@ -3399,364 +3653,395 @@ export class OracleDatabase {
         }
       }
       if (matchedOuter) {
-        return this.evaluateExpression(trimmed.slice(1, -1).trim(), row);
+        return this.evaluateExpressionWithMeta(trimmed.slice(1, -1).trim(), row);
       }
     }
 
-    // Unary plus/minus preceding an expression: e.g. -marks, -ABS(fee), +ROUND(fee, 2), -NULL, +NULL
-    const unaryMatch = trimmed.match(/^([+-])\s*([a-zA-Z_][a-zA-Z0-9_$#.]*|[a-zA-Z_]\w*\s*\([\s\S]*\)|NULL)$/i);
+    // 1. Top-level string concatenation (||)
+    const concatParts = this.splitTopLevelConcat(trimmed);
+    if (concatParts.length > 1) {
+      const joined = concatParts.map(p => {
+        const v = this.evaluateExpression(p, row);
+        return (v === null || v === undefined) ? '' : String(v);
+      }).join('');
+      return meta(joined);
+    }
+
+    // 2. Top-level binary addition / subtraction (supports both numeric and date arithmetic)
+    const addSubSplit = this.splitTopLevelBinaryOp(trimmed, ['+', '-']);
+    if (addSubSplit && addSubSplit.left && addSubSplit.right) {
+      const L = this.evaluateExpressionWithMeta(addSubSplit.left, row);
+      const R = this.evaluateExpressionWithMeta(addSubSplit.right, row);
+      const op = addSubSplit.op;
+
+      if (L.value === null || L.value === undefined || R.value === null || R.value === undefined) {
+        return meta(null);
+      }
+
+      if (L.isDate && R.isDate) {
+        if (op === '+') {
+          throw new OracleError('ORA-00975', 'date + date not allowed');
+        }
+        const diffDays = (L.dateObj.getTime() - R.dateObj.getTime()) / (24 * 60 * 60 * 1000);
+        return meta(this.cleanNumber(diffDays));
+      }
+
+      if (L.isDate && !R.isDate) {
+        const days = this.toOracleNumber(R.value);
+        const msChange = (op === '+' ? days : -days) * 24 * 60 * 60 * 1000;
+        const newDate = new Date(L.dateObj.getTime() + msChange);
+        const hasTime = L.hasTime || Math.abs(days % 1) > 1e-9;
+        const formatted = hasTime ? this.formatCurrentDateTime(newDate) : this.formatCurrentDate(newDate);
+        return meta(formatted, true, newDate, hasTime);
+      }
+
+      if (!L.isDate && R.isDate) {
+        if (op === '-') {
+          throw new OracleError('ORA-00932', 'inconsistent datatypes: expected NUMBER got DATE');
+        }
+        const days = this.toOracleNumber(L.value);
+        const newDate = new Date(R.dateObj.getTime() + days * 24 * 60 * 60 * 1000);
+        const hasTime = R.hasTime || Math.abs(days % 1) > 1e-9;
+        const formatted = hasTime ? this.formatCurrentDateTime(newDate) : this.formatCurrentDate(newDate);
+        return meta(formatted, true, newDate, hasTime);
+      }
+
+      const n1 = this.toOracleNumber(L.value);
+      const n2 = this.toOracleNumber(R.value);
+      return meta(this.cleanNumber(op === '+' ? n1 + n2 : n1 - n2));
+    }
+
+    // 3. Top-level binary multiplication / division
+    const mulDivSplit = this.splitTopLevelBinaryOp(trimmed, ['*', '/']);
+    if (mulDivSplit && mulDivSplit.left && mulDivSplit.right) {
+      const L = this.evaluateExpressionWithMeta(mulDivSplit.left, row);
+      const R = this.evaluateExpressionWithMeta(mulDivSplit.right, row);
+      const op = mulDivSplit.op;
+
+      if (L.value === null || L.value === undefined || R.value === null || R.value === undefined) {
+        return meta(null);
+      }
+      if (L.isDate || R.isDate) {
+        throw new OracleError('ORA-00932', 'inconsistent datatypes: expected NUMBER got DATE');
+      }
+      const n1 = this.toOracleNumber(L.value);
+      const n2 = this.toOracleNumber(R.value);
+      if (op === '/' && n2 === 0) {
+        throw new OracleError('ORA-01476', 'divisor is equal to zero');
+      }
+      return meta(this.cleanNumber(op === '*' ? n1 * n2 : n1 / n2));
+    }
+
+    // 4. Unary plus/minus preceding an expression: e.g. -marks, -ABS(fee), +ROUND(fee, 2), -(6/24), -NULL
+    const unaryMatch = trimmed.match(/^([+-])\s*([a-zA-Z_][a-zA-Z0-9_$#.]*|[a-zA-Z_]\w*\s*\([\s\S]*\)|\([\s\S]*\)|NULL)$/i);
     if (unaryMatch) {
       const sign = unaryMatch[1] === '-' ? -1 : 1;
-      const val = this.evaluateExpression(unaryMatch[2], row);
-      if (val === null || val === undefined) return null;
-      const num = Number(val);
-      if (isNaN(num)) throw new OracleError('ORA-01722', 'invalid number');
-      return this.cleanNumber(sign * num);
+      const operand = this.evaluateExpressionWithMeta(unaryMatch[2], row);
+      if (operand.value === null || operand.value === undefined) return meta(null);
+      if (operand.isDate) throw new OracleError('ORA-00932', 'inconsistent datatypes: expected NUMBER got DATE');
+      const num = this.toOracleNumber(operand.value);
+      return meta(this.cleanNumber(sign * num));
     }
 
-    const nvlMatch = trimmed.match(/^NVL\s*\(\s*([\s\S]+?)\s*,\s*([\s\S]+?)\s*\)$/i);
-    if (nvlMatch) {
-      const val = this.evaluateExpression(nvlMatch[1], row);
-      return (val === null || val === undefined) ? this.evaluateExpression(nvlMatch[2], row) : val;
-    }
-
-    const decodeMatch = trimmed.match(/^DECODE\s*\(([\s\S]+)\)$/i);
-    if (decodeMatch) {
-      const args = this.splitCommaExpressions(decodeMatch[1]);
-      if (args.length < 3) throw new OracleError('ORA-00938', 'not enough arguments for function DECODE');
-      const target = this.evaluateExpression(args[0], row);
-      for (let i = 1; i < args.length - 1; i += 2) {
-        const comp = this.evaluateExpression(args[i], row);
-        if (target === comp) {
-          return this.evaluateExpression(args[i + 1], row);
-        }
-      }
-      if (args.length % 2 === 0) {
-        return this.evaluateExpression(args[args.length - 1], row);
-      }
-      return null;
-    }
-
-    const stringFuncMatch = trimmed.match(/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM)\s*\(([\s\S]+)\)$/i);
-    if (stringFuncMatch) {
-      const fn = stringFuncMatch[1].toUpperCase();
-      const argVal = this.evaluateExpression(stringFuncMatch[2], row);
-      if (argVal === null || argVal === undefined) return null;
-      const str = String(argVal);
-      if (fn === 'UPPER') return str.toUpperCase();
-      if (fn === 'LOWER') return str.toLowerCase();
-      if (fn === 'LENGTH') return str.length;
-      if (fn === 'TRIM') return str.trim();
-      if (fn === 'INITCAP' || fn === 'INTICAP') {
-        return str.replace(/\b\w+/g, s => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase());
-      }
-    }
-
-    const substrMatch = trimmed.match(/^SUBSTR\s*\(([\s\S]+)\)$/i);
-    if (substrMatch) {
-      const args = this.splitCommaExpressions(substrMatch[1]);
-      const strVal = String(this.evaluateExpression(args[0], row) || '');
-      const pos = parseInt(this.evaluateExpression(args[1], row), 10);
-      const start = pos > 0 ? pos - 1 : (pos < 0 ? strVal.length + pos : 0);
-      if (args.length > 2) {
-        const len = parseInt(this.evaluateExpression(args[2], row), 10);
-        return strVal.substr(start, len);
-      }
-      return strVal.substr(start);
-    }
-
-    const concatFuncMatch = trimmed.match(/^CONCAT\s*\(([\s\S]+)\)$/i);
-    if (concatFuncMatch) {
-      const args = this.splitCommaExpressions(concatFuncMatch[1]);
-      if (args.length < 2) throw new OracleError('ORA-00938', 'not enough arguments for function CONCAT');
-      if (args.length > 2) throw new OracleError('ORA-00939', 'too many arguments for function CONCAT');
-      const val1 = this.evaluateExpression(args[0], row);
-      const val2 = this.evaluateExpression(args[1], row);
-      if (val1 === null && val2 === null) return null;
-      const str1 = (val1 === null || val1 === undefined) ? '' : String(val1);
-      const str2 = (val2 === null || val2 === undefined) ? '' : String(val2);
-      return str1 + str2;
-    }
-
-    const mathFuncMatch = trimmed.match(/^(ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER)\s*\(([\s\S]+)\)$/i);
-    if (mathFuncMatch) {
-      const fn = mathFuncMatch[1].toUpperCase();
-      const args = this.splitCommaExpressions(mathFuncMatch[2]);
-      const rawArg0 = this.evaluateExpression(args[0], row);
-      if (rawArg0 === null || rawArg0 === undefined) return null;
-      const num1 = Number(rawArg0);
-      if (isNaN(num1)) {
-        if (fn === 'TRUNC') {
-          const d = this.parseOracleDate(rawArg0);
-          return d ? this.formatCurrentDate(d) : null;
-        }
-        return null;
-      }
-
-      if (fn === 'ABS') return this.cleanNumber(Math.abs(num1));
-      if (fn === 'SIGN') return num1 > 0 ? 1 : (num1 < 0 ? -1 : 0);
-      if (fn === 'CEIL') return Math.ceil(num1);
-      if (fn === 'FLOOR') return Math.floor(num1);
-      if (fn === 'SQRT') {
-        if (num1 < 0) throw new OracleError('ORA-01428', 'argument out of range');
-        return this.cleanNumber(Math.sqrt(num1));
-      }
-      if (fn === 'POWER') {
-        const rawArg1 = this.evaluateExpression(args[1], row);
-        if (rawArg1 === null || rawArg1 === undefined) return null;
-        const num2 = Number(rawArg1);
-        return this.cleanNumber(Math.pow(num1, num2));
-      }
-      if (fn === 'MOD') {
-        const rawArg1 = this.evaluateExpression(args[1], row);
-        if (rawArg1 === null || rawArg1 === undefined) return null;
-        const num2 = Number(rawArg1);
-        if (isNaN(num2)) return null;
-        // In Oracle SQL, MOD(m, 0) returns m
-        return num2 === 0 ? this.cleanNumber(num1) : this.cleanNumber(num1 % num2);
-      }
-      const decimals = args.length > 1 ? parseInt(this.evaluateExpression(args[1], row), 10) : 0;
-      const factor = Math.pow(10, decimals);
-      if (fn === 'ROUND') return this.cleanNumber(Math.round(num1 * factor) / factor);
-      if (fn === 'TRUNC') return this.cleanNumber(Math.trunc(num1 * factor) / factor);
-    }
-
-    const addMonthsMatch = trimmed.match(/^ADD_MONTHS\s*\(([\s\S]+)\)$/i);
-    if (addMonthsMatch) {
-      const args = this.splitCommaExpressions(addMonthsMatch[1]);
-      const dtVal = this.evaluateExpression(args[0], row);
-      const numMonths = parseInt(this.evaluateExpression(args[1], row), 10) || 0;
-      const d = this.parseOracleDate(dtVal) || new Date();
-      d.setMonth(d.getMonth() + numMonths);
-      return this.formatCurrentDate(d);
-    }
-
-    const lastDayMatch = trimmed.match(/^LAST_DAY\s*\(([\s\S]+)\)$/i);
-    if (lastDayMatch) {
-      const dtVal = this.evaluateExpression(lastDayMatch[1], row);
-      const d = this.parseOracleDate(dtVal) || new Date();
-      const lastD = new Date(d.getFullYear(), d.getMonth() + 1, 0);
-      return this.formatCurrentDate(lastD);
-    }
-
-    const monthsBetweenMatch = trimmed.match(/^MONTHS_BETWEEN\s*\(([\s\S]+)\)$/i);
-    if (monthsBetweenMatch) {
-      const args = this.splitCommaExpressions(monthsBetweenMatch[1]);
-      const d1 = this.parseOracleDate(this.evaluateExpression(args[0], row)) || new Date();
-      const d2 = this.parseOracleDate(this.evaluateExpression(args[1], row)) || new Date();
-      const diffMonths = (d1.getFullYear() - d2.getFullYear()) * 12 + (d1.getMonth() - d2.getMonth()) + (d1.getDate() - d2.getDate()) / 31;
-      return this.cleanNumber(Math.round(diffMonths * 100) / 100);
-    }
-
-    const toCharMatch = trimmed.match(/^TO_CHAR\s*\(([\s\S]+)\)$/i);
-    if (toCharMatch) {
-      const args = this.splitCommaExpressions(toCharMatch[1]);
-      const val = this.evaluateExpression(args[0], row);
-      if (val === null || val === undefined) return null;
-      if (args.length === 1) return String(val);
-      const fmt = String(this.evaluateExpression(args[1], row) || '').toUpperCase();
-      return this.formatDateWithOraclePattern(val, fmt);
-    }
-
-    const toDateMatch = trimmed.match(/^TO_DATE\s*\(([\s\S]+)\)$/i);
-    if (toDateMatch) {
-      const args = this.splitCommaExpressions(toDateMatch[1]);
-      const str = String(this.evaluateExpression(args[0], row) || '');
-      const d = this.parseOracleDate(str) || new Date();
-      return this.formatCurrentDate(d);
-    }
-
+    // 5. Special SQL keyword syntax: EXTRACT(part FROM expr)
     const extractMatch = trimmed.match(/^EXTRACT\s*\(\s*(YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)\s+FROM\s+([\s\S]+?)\s*\)$/i);
     if (extractMatch) {
       const part = extractMatch[1].toUpperCase();
-      const val = this.evaluateExpression(extractMatch[2], row);
-      const d = this.parseOracleDate(val) || new Date();
-      if (part === 'YEAR') return d.getFullYear();
-      if (part === 'MONTH') return d.getMonth() + 1;
-      if (part === 'DAY') return d.getDate();
-      if (part === 'HOUR') return d.getHours();
-      if (part === 'MINUTE') return d.getMinutes();
-      if (part === 'SECOND') return d.getSeconds();
+      const targetMeta = this.evaluateExpressionWithMeta(extractMatch[2], row);
+      if (targetMeta.value === null || targetMeta.value === undefined) return meta(null);
+      const d = (targetMeta.isDate && targetMeta.dateObj)
+        ? targetMeta.dateObj
+        : (this.parseOracleDate(targetMeta.value) || this.getStatementNow());
+      if (part === 'YEAR') return meta(d.getFullYear());
+      if (part === 'MONTH') return meta(d.getMonth() + 1);
+      if (part === 'DAY') return meta(d.getDate());
+      if (part === 'HOUR') return meta(d.getHours());
+      if (part === 'MINUTE') return meta(d.getMinutes());
+      if (part === 'SECOND') return meta(d.getSeconds());
     }
 
-    // Date arithmetic: SYSDATE + n, CURRENT_DATE + n, SYSDATE - n, CURRENT_DATE - n
-    const dateArithMatch = trimmed.match(/^(SYSDATE|CURRENT_DATE)\s*([+-])\s*(\d+(?:\.\d+)?)$/i);
-    if (dateArithMatch) {
-      const op = dateArithMatch[2];
-      const days = parseFloat(dateArithMatch[3]);
-      const now = new Date();
-      const msChange = (op === '+' ? days : -days) * 24 * 60 * 60 * 1000;
-      return this.formatCurrentDate(new Date(now.getTime() + msChange));
-    }
-    const dateArithRevMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*\+\s*(SYSDATE|CURRENT_DATE)$/i);
-    if (dateArithRevMatch) {
-      const days = parseFloat(dateArithRevMatch[1]);
-      return this.formatCurrentDate(new Date(Date.now() + days * 24 * 60 * 60 * 1000));
-    }
+    // 6. Single SQL function call FUNC(args...)
+    const fnCall = this.parseSingleFunctionCall(trimmed);
+    if (fnCall) {
+      const { fn, argsStr } = fnCall;
 
-    if (/^SYSDATE$/i.test(trimmed)) {
-      return this.formatSysdate();
-    }
+      if (fn === 'NVL') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 2) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        const valMeta = this.evaluateExpressionWithMeta(args[0], row);
+        return (valMeta.value === null || valMeta.value === undefined)
+          ? this.evaluateExpressionWithMeta(args[1], row)
+          : valMeta;
+      }
 
-    if (/^CURRENT_DATE$/i.test(trimmed)) {
-      return this.formatCurrentDate();
-    }
-
-    if (/^(CURRENT_TIME|LOCALTIME)$/i.test(trimmed)) {
-      return this.formatCurrentTime();
-    }
-
-    if (/^(CURRENT_TIMESTAMP|SYSTIMESTAMP)$/i.test(trimmed)) {
-      return this.formatCurrentTimestamp(true);
-    }
-
-    if (/^LOCALTIMESTAMP$/i.test(trimmed)) {
-      return this.formatCurrentTimestamp(false);
-    }
-
-    if (/^SESSIONTIMEZONE$/i.test(trimmed)) {
-      return this.getSessionTimeZone();
-    }
-
-    if (/^DBTIMEZONE$/i.test(trimmed)) {
-      return '+00:00';
-    }
-
-    if (/^USER$/i.test(trimmed)) {
-      return (this.db.currentUser || 'SYS').toUpperCase();
-    }
-
-    if (/^SYS_CONTEXT\s*\(\s*['"]USERENV['"]\s*,\s*['"]CURRENT_USER['"]\s*\)$/i.test(trimmed)) {
-      return (this.db.currentUser || 'SYS').toUpperCase();
-    }
-
-    if (trimmed.includes('||')) {
-      const concatParts = trimmed.split('||');
-      return concatParts.map(p => {
-        const v = this.evaluateExpression(p.trim(), row);
-        return v === null ? '' : String(v);
-      }).join('');
-    }
-
-    if (/^null$/i.test(trimmed)) return null;
-    if (/^true$/i.test(trimmed)) return 1;
-    if (/^false$/i.test(trimmed)) return 0;
-    if (/^'([^']*(?:''[^']*)*)'$/.test(trimmed)) {
-      return trimmed.slice(1, -1).replace(/''/g, "'");
-    }
-    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
-      return this.cleanNumber(Number(trimmed));
-    }
-
-    if (/[-+*/]/.test(trimmed)) {
-      try {
-        let evalStr = trimmed;
-
-        // In Oracle SQL, strings in arithmetic expressions are implicitly converted to numbers (e.g. '1' + '1' -> 2).
-        // If a string literal cannot be converted to a number, Oracle throws ORA-01722: invalid number.
-        if (/'[^']*'/.test(evalStr)) {
-          let hasInvalidNumber = false;
-          evalStr = evalStr.replace(/'([^']*)'/g, (_, strVal) => {
-            const unquoted = strVal.replace(/''/g, "'").trim();
-            if (unquoted === '' || isNaN(Number(unquoted))) {
-              hasInvalidNumber = true;
-              return 'NaN';
-            }
-            return String(Number(unquoted));
-          });
-          if (hasInvalidNumber) {
-            throw new OracleError('ORA-01722', 'invalid number');
+      if (fn === 'DECODE') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length < 3) throw new OracleError('ORA-00938', 'not enough arguments for function DECODE');
+        const target = this.evaluateExpression(args[0], row);
+        for (let i = 1; i < args.length - 1; i += 2) {
+          const comp = this.evaluateExpression(args[i], row);
+          if (target === comp) {
+            return this.evaluateExpressionWithMeta(args[i + 1], row);
           }
         }
+        if (args.length % 2 === 0) {
+          return this.evaluateExpressionWithMeta(args[args.length - 1], row);
+        }
+        return meta(null);
+      }
 
-        // Resolve nested/embedded SQL function calls within arithmetic: e.g. -ABS(fee), 100 - ABS(fee)
-        while (/\b(ABS|ROUND|TRUNC|MOD|SIGN|CEIL|FLOOR|POWER|SQRT|NVL|DECODE|UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT)\s*\([^()]*\)/i.test(evalStr)) {
-          evalStr = evalStr.replace(/\b(ABS|ROUND|TRUNC|MOD|SIGN|CEIL|FLOOR|POWER|SQRT|NVL|DECODE|UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT)\s*\(([^()]*)\)/gi, (funcCall) => {
-            const val = this.evaluateExpression(funcCall, row);
-            if (val === null || val === undefined) return 'NULL';
-            const num = Number(val);
-            if (isNaN(num)) return 'NaN';
-            return num < 0 ? `(${num})` : String(num);
-          });
+      if (['UPPER', 'LOWER', 'INITCAP', 'INTICAP', 'LENGTH', 'TRIM'].includes(fn)) {
+        const argVal = this.evaluateExpression(argsStr, row);
+        if (argVal === null || argVal === undefined) return meta(null);
+        const str = String(argVal);
+        if (fn === 'UPPER') return meta(str.toUpperCase());
+        if (fn === 'LOWER') return meta(str.toLowerCase());
+        if (fn === 'LENGTH') return meta(str.length);
+        if (fn === 'TRIM') return meta(str.trim());
+        return meta(str.replace(/\b\w+/g, s => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase()));
+      }
+
+      if (fn === 'SUBSTR') {
+        const args = this.splitCommaExpressions(argsStr);
+        const rawStr = this.evaluateExpression(args[0], row);
+        if (rawStr === null || rawStr === undefined) return meta(null);
+        const strVal = String(rawStr);
+        const pos = parseInt(this.evaluateExpression(args[1], row), 10);
+        const start = pos > 0 ? pos - 1 : (pos < 0 ? Math.max(0, strVal.length + pos) : 0);
+        if (args.length > 2) {
+          const len = parseInt(this.evaluateExpression(args[2], row), 10);
+          return meta(strVal.substr(start, len));
+        }
+        return meta(strVal.substr(start));
+      }
+
+      if (fn === 'CONCAT') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length < 2) throw new OracleError('ORA-00938', 'not enough arguments for function CONCAT');
+        if (args.length > 2) throw new OracleError('ORA-00939', 'too many arguments for function CONCAT');
+        const val1 = this.evaluateExpression(args[0], row);
+        const val2 = this.evaluateExpression(args[1], row);
+        if (val1 === null && val2 === null) return meta(null);
+        const str1 = (val1 === null || val1 === undefined) ? '' : String(val1);
+        const str2 = (val2 === null || val2 === undefined) ? '' : String(val2);
+        return meta(str1 + str2);
+      }
+
+      if (['ROUND', 'TRUNC', 'MOD', 'ABS', 'SIGN', 'CEIL', 'FLOOR', 'SQRT', 'POWER'].includes(fn)) {
+        const args = this.splitCommaExpressions(argsStr);
+        const arg0Meta = this.evaluateExpressionWithMeta(args[0], row);
+        if (arg0Meta.value === null || arg0Meta.value === undefined) return meta(null);
+
+        if (fn === 'TRUNC' && arg0Meta.isDate && arg0Meta.dateObj) {
+          const d = new Date(arg0Meta.dateObj.getFullYear(), arg0Meta.dateObj.getMonth(), arg0Meta.dateObj.getDate());
+          return meta(this.formatCurrentDate(d), true, d, false);
         }
 
-        let hasInvalidIdentifier = null;
-        let hasInvalidNumber = false;
-
-        evalStr = evalStr.replace(/\b([a-zA-Z_][a-zA-Z0-9_.]*)\b/g, (match) => {
-          const up = match.toUpperCase();
-          if (up === 'NULL') return 'NULL';
-          if (/^(CASE|WHEN|THEN|ELSE|END|AND|OR|NOT)$/i.test(up)) return match;
-
-          let colVal = undefined;
-          if (row) {
-            if (row[up] !== undefined) {
-              colVal = row[up];
-            } else {
-              const suffix = '.' + up;
-              for (const [k, v] of Object.entries(row)) {
-                if (k.endsWith(suffix)) {
-                  colVal = v;
-                  break;
-                }
-              }
-            }
+        const num1 = Number(arg0Meta.value);
+        if (isNaN(num1)) {
+          if (fn === 'TRUNC') {
+            const d = this.parseOracleDate(arg0Meta.value);
+            if (!d) return meta(null);
+            const truncD = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+            return meta(this.formatCurrentDate(truncD), true, truncD, false);
           }
+          return meta(null);
+        }
 
-          if (colVal !== undefined) {
-            if (colVal === null) return 'NULL';
-            const num = Number(colVal);
-            if (isNaN(num)) {
-              hasInvalidNumber = true;
-              return 'NaN';
-            }
-            return num < 0 ? `(${num})` : String(num);
+        if (fn === 'ABS') return meta(this.cleanNumber(Math.abs(num1)));
+        if (fn === 'SIGN') return meta(num1 > 0 ? 1 : (num1 < 0 ? -1 : 0));
+        if (fn === 'CEIL') return meta(Math.ceil(num1));
+        if (fn === 'FLOOR') return meta(Math.floor(num1));
+        if (fn === 'SQRT') {
+          if (num1 < 0) throw new OracleError('ORA-01428', 'argument out of range');
+          return meta(this.cleanNumber(Math.sqrt(num1)));
+        }
+        if (fn === 'POWER') {
+          const rawArg1 = this.evaluateExpression(args[1], row);
+          if (rawArg1 === null || rawArg1 === undefined) return meta(null);
+          return meta(this.cleanNumber(Math.pow(num1, Number(rawArg1))));
+        }
+        if (fn === 'MOD') {
+          const rawArg1 = this.evaluateExpression(args[1], row);
+          if (rawArg1 === null || rawArg1 === undefined) return meta(null);
+          const num2 = Number(rawArg1);
+          if (isNaN(num2)) return meta(null);
+          return meta(num2 === 0 ? this.cleanNumber(num1) : this.cleanNumber(num1 % num2));
+        }
+        const decimals = args.length > 1 ? parseInt(this.evaluateExpression(args[1], row), 10) : 0;
+        const factor = Math.pow(10, decimals);
+        if (fn === 'ROUND') return meta(this.cleanNumber(Math.round(num1 * factor) / factor));
+        if (fn === 'TRUNC') return meta(this.cleanNumber(Math.trunc(num1 * factor) / factor));
+      }
+
+      if (fn === 'ADD_MONTHS') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 2) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        const dtMeta = this.evaluateExpressionWithMeta(args[0], row);
+        const monthsRaw = this.evaluateExpression(args[1], row);
+        if (dtMeta.value === null || dtMeta.value === undefined || monthsRaw === null || monthsRaw === undefined) {
+          return meta(null);
+        }
+        const numMonths = parseInt(monthsRaw, 10) || 0;
+        const d = (dtMeta.isDate && dtMeta.dateObj)
+          ? new Date(dtMeta.dateObj.getTime())
+          : (this.parseOracleDate(dtMeta.value) || this.getStatementNow());
+        d.setMonth(d.getMonth() + numMonths);
+        const formatted = dtMeta.hasTime ? this.formatCurrentDateTime(d) : this.formatCurrentDate(d);
+        return meta(formatted, true, d, dtMeta.hasTime);
+      }
+
+      if (fn === 'LAST_DAY') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 1) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        const dtMeta = this.evaluateExpressionWithMeta(args[0], row);
+        if (dtMeta.value === null || dtMeta.value === undefined) return meta(null);
+        const d = (dtMeta.isDate && dtMeta.dateObj)
+          ? dtMeta.dateObj
+          : (this.parseOracleDate(dtMeta.value) || this.getStatementNow());
+        const lastD = new Date(d.getFullYear(), d.getMonth() + 1, 0, d.getHours(), d.getMinutes(), d.getSeconds());
+        const formatted = dtMeta.hasTime ? this.formatCurrentDateTime(lastD) : this.formatCurrentDate(lastD);
+        return meta(formatted, true, lastD, dtMeta.hasTime);
+      }
+
+      if (fn === 'NEXT_DAY') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 2) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        const dtMeta = this.evaluateExpressionWithMeta(args[0], row);
+        const dayVal = this.evaluateExpression(args[1], row);
+        if (dtMeta.value === null || dtMeta.value === undefined || dayVal === null || dayVal === undefined) {
+          return meta(null);
+        }
+        const d = (dtMeta.isDate && dtMeta.dateObj)
+          ? dtMeta.dateObj
+          : this.parseOracleDate(dtMeta.value);
+        if (!d) {
+          throw new OracleError('ORA-01858', 'a non-numeric character was found where a numeric was expected');
+        }
+        const nextD = this.resolveNextDay(d, dayVal);
+        const formatted = dtMeta.hasTime ? this.formatCurrentDateTime(nextD) : this.formatCurrentDate(nextD);
+        return meta(formatted, true, nextD, dtMeta.hasTime);
+      }
+
+      if (fn === 'MONTHS_BETWEEN') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 2) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        const m1 = this.evaluateExpressionWithMeta(args[0], row);
+        const m2 = this.evaluateExpressionWithMeta(args[1], row);
+        if (m1.value === null || m1.value === undefined || m2.value === null || m2.value === undefined) {
+          return meta(null);
+        }
+        const d1 = (m1.isDate && m1.dateObj) ? m1.dateObj : (this.parseOracleDate(m1.value) || this.getStatementNow());
+        const d2 = (m2.isDate && m2.dateObj) ? m2.dateObj : (this.parseOracleDate(m2.value) || this.getStatementNow());
+        const diffMonths = (d1.getFullYear() - d2.getFullYear()) * 12 + (d1.getMonth() - d2.getMonth()) + (d1.getDate() - d2.getDate()) / 31;
+        return meta(this.cleanNumber(Math.round(diffMonths * 100) / 100));
+      }
+
+      if (fn === 'TO_CHAR') {
+        const args = this.splitCommaExpressions(argsStr);
+        const arg0Meta = this.evaluateExpressionWithMeta(args[0], row);
+        if (arg0Meta.value === null || arg0Meta.value === undefined) return meta(null);
+        if (args.length === 1) return meta(String(arg0Meta.value));
+        const fmt = String(this.evaluateExpression(args[1], row) || '').toUpperCase();
+        const dateInput = (arg0Meta.isDate && arg0Meta.dateObj) ? arg0Meta.dateObj : arg0Meta.value;
+        return meta(this.formatDateWithOraclePattern(dateInput, fmt));
+      }
+
+      if (fn === 'TO_DATE') {
+        const args = this.splitCommaExpressions(argsStr);
+        const rawStr = this.evaluateExpression(args[0], row);
+        if (rawStr === null || rawStr === undefined) return meta(null);
+        const fmt = args.length > 1 ? String(this.evaluateExpression(args[1], row) || '') : null;
+        const d = this.parseOracleDate(String(rawStr), fmt);
+        if (!d) {
+          throw new OracleError('ORA-01858', 'a non-numeric character was found where a numeric was expected');
+        }
+        const hasTime = this.hasTimeComponent(rawStr) || (fmt && /HH/i.test(fmt));
+        const formatted = hasTime ? this.formatCurrentDateTime(d) : this.formatCurrentDate(d);
+        return meta(formatted, true, d, Boolean(hasTime));
+      }
+
+      if (fn === 'SYS_CONTEXT') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length === 2) {
+          const ns = String(this.evaluateExpression(args[0], row) || '').toUpperCase();
+          const param = String(this.evaluateExpression(args[1], row) || '').toUpperCase();
+          if (ns === 'USERENV' && param === 'CURRENT_USER') {
+            return meta((this.db.currentUser || 'SYS').toUpperCase());
           }
-
-          // If not in row and we have a valid row, check if it's a group function or an unrecognized column identifier
-          if (/^(COUNT|SUM|AVG|MIN|MAX)$/i.test(up)) {
-            throw new OracleError('ORA-00934', 'group function is not allowed here');
-          }
-          if (row && Object.keys(row).length > 0) {
-            hasInvalidIdentifier = up;
-          }
-          return match;
-        });
-
-        if (hasInvalidIdentifier) {
-          throw new OracleError('ORA-00904', `"${hasInvalidIdentifier}": invalid identifier`);
         }
-        if (hasInvalidNumber) {
-          throw new OracleError('ORA-01722', 'invalid number');
-        }
-
-        // In SQL, any arithmetic operation with NULL results in NULL
-        if (/\bNULL\b/i.test(evalStr)) {
-          return null;
-        }
-
-        // Normalize adjacent signs (e.g. -- -> +, +- -> -, -+ -> -) to prevent JS syntax error on prefix operators
-        evalStr = evalStr.replace(/--/g, ' + ').replace(/\+\+/g, ' + ').replace(/\+-/g, ' - ').replace(/-\+/g, ' - ');
-
-        if (/^[\d\s+\-*/().]+$/.test(evalStr)) {
-          const res = Function(`'use strict'; return (${evalStr});`)();
-          return typeof res === 'number' ? this.cleanNumber(res) : res;
-        }
-      } catch (e) {
-        if (e instanceof OracleError) throw e;
       }
     }
 
+    // 7. Date & session pseudo-columns / keywords
+    if (/^SYSDATE$/i.test(trimmed)) {
+      const now = this.getStatementNow();
+      return meta(this.formatCurrentDate(now), true, now, false);
+    }
+
+    if (/^CURRENT_DATE$/i.test(trimmed)) {
+      const now = this.getStatementNow();
+      return meta(this.formatCurrentDate(now), true, now, false);
+    }
+
+    if (/^(CURRENT_TIME|LOCALTIME)$/i.test(trimmed)) {
+      return meta(this.formatCurrentTime(this.getStatementNow()));
+    }
+
+    if (/^(CURRENT_TIMESTAMP|SYSTIMESTAMP)$/i.test(trimmed)) {
+      const now = this.getStatementNow();
+      return meta(this.formatCurrentTimestamp(true, now), true, now, true);
+    }
+
+    if (/^LOCALTIMESTAMP$/i.test(trimmed)) {
+      const now = this.getStatementNow();
+      return meta(this.formatCurrentTimestamp(false, now), true, now, true);
+    }
+
+    if (/^SESSIONTIMEZONE$/i.test(trimmed)) {
+      return meta(this.getSessionTimeZone());
+    }
+
+    if (/^DBTIMEZONE$/i.test(trimmed)) {
+      return meta('+00:00');
+    }
+
+    if (/^USER$/i.test(trimmed)) {
+      return meta((this.db.currentUser || 'SYS').toUpperCase());
+    }
+
+    // 8. Literals
+    if (/^null$/i.test(trimmed)) return meta(null);
+    if (/^true$/i.test(trimmed)) return meta(1);
+    if (/^false$/i.test(trimmed)) return meta(0);
+    if (/^'([^']*(?:''[^']*)*)'$/.test(trimmed)) {
+      return meta(trimmed.slice(1, -1).replace(/''/g, "'"));
+    }
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      return meta(this.cleanNumber(Number(trimmed)));
+    }
+
+    // 9. Column resolution from row
     const colUpper = trimmed.toUpperCase();
+    const resolveColMeta = (val) => {
+      if (typeof val === 'string' && /^\d{1,2}-[A-Za-z]{3}-\d{2,4}(?:\s+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?)?$/.test(val.trim())) {
+        const parsedD = this.parseOracleDate(val);
+        if (parsedD) {
+          return meta(val, true, parsedD, this.hasTimeComponent(val));
+        }
+      }
+      return meta(val);
+    };
+
     if (row && row[colUpper] !== undefined) {
-      return row[colUpper];
+      return resolveColMeta(row[colUpper]);
     }
 
     if (row) {
       const suffix = '.' + colUpper;
       for (const [k, v] of Object.entries(row)) {
         if (k.endsWith(suffix)) {
-          return v;
+          return resolveColMeta(v);
         }
       }
     }
@@ -3774,7 +4059,7 @@ export class OracleDatabase {
       throw new OracleError('ORA-00904', `"${colUpper}": invalid identifier`);
     }
 
-    return trimmed;
+    return meta(trimmed);
   }
 
   evaluateWhereCondition(row, condition) {
