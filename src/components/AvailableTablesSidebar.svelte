@@ -42,9 +42,9 @@
         <div class="available-table-card">
           <div class="card-head">
             <span class="table-name">{capitalize(tableName)}</span>
-            <span class="table-count">{(table.rows?.length || 0)} rows</span>
+            <span class="table-count">{(table.rows?.length || 0)} {(table.rows?.length || 0) === 1 ? 'row' : 'rows'}</span>
           </div>
-          <div style="overflow-x: auto;">
+          <div class="available-table-scroll">
             <table>
               <thead>
                 <tr>
@@ -61,7 +61,7 @@
                     </td>
                   </tr>
                 {:else}
-                  {#each table.rows.slice(0, 10) as row}
+                  {#each table.rows.slice(0, 100) as row}
                     <tr>
                       {#each (table.columns || []) as col}
                         <td>
@@ -80,6 +80,11 @@
               </tbody>
             </table>
           </div>
+          {#if table.rows && table.rows.length > 100}
+            <div class="available-table-more">
+              Showing first 100 of {table.rows.length} rows
+            </div>
+          {/if}
         </div>
       {/each}
     {/if}

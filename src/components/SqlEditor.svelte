@@ -14,9 +14,7 @@
   export let onOpenImport = () => {};
   export let onOpenExport = () => {};
   export let activeConnection = 'SQL_CLASS';
-  export let databases = {};
   export let history = [];
-  export let onSelectConnection = (name) => {};
   export let onClearHistory = () => {};
   export let onLoadHistoryItem = (sql) => {};
 
@@ -447,25 +445,7 @@
           &rsaquo;
         </button>
       {/if}
-
-      <!-- Connection Worksheet Tabs -->
-      <div class="worksheet-tabs" role="tablist" aria-label="Connection Worksheets">
-        {#each Object.entries(databases || {}) as [dbKey, dbObj]}
-          {@const isActive = (activeConnection || '').toUpperCase() === dbKey.toUpperCase()}
-          <button
-            class="worksheet-tab"
-            class:active={isActive}
-            role="tab"
-            aria-selected={isActive}
-            on:click={() => onSelectConnection(dbKey)}
-            title="Switch to {dbObj.name || dbKey} worksheet"
-          >
-            <span class="tab-conn-indicator" class:connected={isActive}>●</span>
-            <span class="tab-conn-name">{dbObj.name || dbKey}</span>
-            <span class="tab-label-sub">sql</span>
-          </button>
-        {/each}
-      </div>
+      <span class="section-heading">Input</span>
     </div>
 
     <div class="toolbar-right">

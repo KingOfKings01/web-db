@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
-  import { comparisonTablesStore, oracleDb, activeDatabaseStore, databasesStore } from './lib/db-store.js';
+  import { comparisonTablesStore, oracleDb, activeDatabaseStore } from './lib/db-store.js';
 
   import Header from './components/Header.svelte';
   import ConnectionsSidebar from './components/ConnectionsSidebar.svelte';
@@ -311,14 +311,6 @@ SELECT * FROM courses;`;
         saveConnectionState();
       }
     }, 10);
-  }
-
-  function handleSelectConnection(dbName) {
-    try {
-      oracleDb.connectDatabase(dbName);
-    } catch (err) {
-      alert(err.message || String(err));
-    }
   }
 
   function handleClearHistory() {
@@ -672,9 +664,7 @@ SELECT * FROM courses;`;
           onOpenImport={() => handleOpenImport()}
           onOpenExport={() => handleOpenExport('editor')}
           activeConnection={currentActiveDb}
-          databases={$databasesStore}
           history={historyByConnection[currentActiveDb] || []}
-          onSelectConnection={handleSelectConnection}
           onClearHistory={handleClearHistory}
           onLoadHistoryItem={handleLoadHistoryItem}
         />

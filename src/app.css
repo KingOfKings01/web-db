@@ -272,6 +272,8 @@ body.theme-dark .icon-moon { display: none; }
   background-color: var(--bg-sidebar);
   border-color: var(--border-light);
   overflow: hidden;
+  min-height: 0;
+  height: 100%;
   transition: width 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
   flex-shrink: 0;
 }
@@ -377,8 +379,25 @@ body.is-sidebar-resizing .sidebar {
 
 .sidebar-content {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-medium) transparent;
+}
+
+.sidebar-content::-webkit-scrollbar {
+  width: 8px;
+}
+
+.sidebar-content::-webkit-scrollbar-thumb {
+  background-color: var(--border-medium);
+  border-radius: 4px;
+}
+
+.sidebar-content::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .sidebar-footer {
@@ -561,74 +580,6 @@ body.theme-dark .schema-col-type {
   font-size: 15px;
   font-weight: 700;
   color: var(--text-main);
-}
-
-/* Connection Worksheet Tabs */
-.worksheet-tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  max-width: 480px;
-}
-
-.worksheet-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.worksheet-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  background-color: transparent;
-  border: 1px solid transparent;
-  color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  white-space: nowrap;
-}
-
-.worksheet-tab:hover {
-  background-color: var(--bg-hover);
-  color: var(--text-main);
-}
-
-.worksheet-tab.active {
-  background-color: var(--bg-subtle);
-  border-color: var(--border-medium);
-  color: var(--text-main);
-  box-shadow: var(--shadow-sm);
-}
-
-.tab-conn-indicator {
-  font-size: 10px;
-  color: var(--text-subtle);
-}
-
-.tab-conn-indicator.connected {
-  color: var(--success-green);
-  text-shadow: 0 0 6px rgba(16, 185, 129, 0.4);
-}
-
-.tab-conn-name {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tab-label-sub {
-  font-size: 9px;
-  text-transform: uppercase;
-  background-color: rgba(148, 163, 184, 0.2);
-  padding: 1px 4px;
-  border-radius: 3px;
-  color: var(--text-muted);
-  font-weight: 700;
 }
 
 /* History Dropdown Anchor & Popup */
@@ -1391,6 +1342,34 @@ body.theme-dark .output-data-table th {
   border-radius: 6px;
   box-shadow: var(--shadow-sm);
   overflow: hidden;
+  flex-shrink: 0;
+}
+
+.available-table-scroll {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 360px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-medium) transparent;
+}
+
+.available-table-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.available-table-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-medium);
+  border-radius: 4px;
+}
+
+.available-table-more {
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background-color: var(--bg-subtle);
+  border-top: 1px solid var(--border-light);
+  text-align: center;
 }
 
 .available-table-card .card-head {
@@ -1420,6 +1399,9 @@ body.theme-dark .output-data-table th {
 }
 
 .available-table-card th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   background-color: #f8fafc;
   color: #1e3a8a;
   padding: 6px 8px;
