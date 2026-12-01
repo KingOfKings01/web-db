@@ -207,6 +207,7 @@
     const continuationEnd = /(?:\b(?:SELECT|FROM|WHERE|JOIN|ON|AND|OR|BY|INTO|VALUES|SET|AS|UNION|ALL|WHEN|THEN|ELSE|CONNECT|START|,|=|\+|-|\*|\/|\.|\()\s*)$/i;
     let previousCodeLine = null;
     let previousLineNumber = 0;
+    let currentStatementKind = null;
 
     function addMissingSemicolon(lineNumber, message) {
       const column = lines[lineNumber - 1].trimEnd().length;
@@ -225,14 +226,24 @@
       const code = line.replace(/--.*$/, '').trim();
       if (!code) continue;
 
+      const isSelectContinuation =
+        /^SELECT\b/i.test(code) &&
+        (currentStatementKind === 'INSERT' || currentStatementKind === 'WITH' || currentStatementKind === 'CREATE');
+
       if (statementStart.test(code) && previousCodeLine && !previousCodeLine.endsWith(';') &&
-          !continuationEnd.test(previousCodeLine) && !sqlPlusCmd.test(previousCodeLine)) {
+          !continuationEnd.test(previousCodeLine) && !sqlPlusCmd.test(previousCodeLine) && !isSelectContinuation) {
         addMissingSemicolon(previousLineNumber, 'Missing semicolon before the next SQL statement.');
+      }
+
+      if (!currentStatementKind) {
+        const kwMatch = code.match(/^(SELECT|INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|WITH)\b/i);
+        if (kwMatch) currentStatementKind = kwMatch[1].toUpperCase();
       }
 
       if (code.endsWith(';') || sqlPlusCmd.test(code)) {
         previousCodeLine = null;
         previousLineNumber = 0;
+        currentStatementKind = null;
       } else {
         previousCodeLine = code;
         previousLineNumber = index + 1;

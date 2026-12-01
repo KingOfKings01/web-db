@@ -1019,6 +1019,114 @@ assertTest("TO_DATE('31-02-2027', 'DD-MM-YYYY') throws ORA-01839 (invalid day fo
 const toDateMismatch = db.executeScript("SELECT TO_DATE('2027-01-01', 'DD-MM-YYYY') FROM Dual;");
 assertTest("TO_DATE('2027-01-01', 'DD-MM-YYYY') throws ORA-01861 (literal does not match format)", toDateMismatch[0].type === 'ERROR' && toDateMismatch[0].error.code === 'ORA-01861');
 
+// 23. Bulk DML: Multi-row INSERT VALUES, INSERT ALL, INSERT INTO ... SELECT, Bulk UPDATE & Bulk DELETE
+db.executeScript(`
+  DROP TABLE CUSTOMERS;
+  CREATE TABLE CUSTOMERS (
+    customer_id NUMBER PRIMARY KEY,
+    first_name VARCHAR2(30),
+    last_name VARCHAR2(30),
+    age NUMBER,
+    country VARCHAR2(30)
+  );
+`);
+
+// 23.1 Multi-row INSERT VALUES (...), (...), ...
+const multiIns = db.executeScript(`
+  INSERT INTO CUSTOMERS VALUES
+    (1, 'Jhon', 'Weak', 56, 'USA'),
+    (2, 'Jhon', 'Weak', 56, 'USA'),
+    (3, 'Jhon', 'Weak', 56, 'USA'),
+    (4, 'Jhon', 'Weak', 56, 'USA'),
+    (5, 'Jhon', 'Weak', 56, 'USA'),
+    (6, 'Jhon', 'Weak', 56, 'USA');
+`);
+assertTest("Multi-row INSERT INTO CUSTOMERS VALUES (...), (...) inserts 6 rows", multiIns[0].type === 'DML' && multiIns[0].rowsAffected === 6 && multiIns[0].message === '6 rows created.');
+assertTest("CUSTOMERS table has 6 rows after multi-row INSERT", db.executeScript("SELECT * FROM CUSTOMERS;")[0].rows.length === 6);
+
+// 23.2 Multi-row INSERT atomicity: intra-batch PK duplicate fails and inserts 0 rows
+const multiInsDup = db.executeScript(`
+  INSERT INTO CUSTOMERS VALUES
+    (10, 'Alice', 'Smith', 25, 'UK'),
+    (10, 'Bob', 'Brown', 30, 'UK');
+`);
+assertTest("Multi-row INSERT with intra-batch PK conflict throws ORA-00001", multiInsDup[0].type === 'ERROR' && multiInsDup[0].error.code === 'ORA-00001');
+assertTest("Failed multi-row INSERT rolls back cleanly (still 6 rows)", db.executeScript("SELECT * FROM CUSTOMERS;")[0].rows.length === 6);
+
+// 23.3 Oracle INSERT ALL ... SELECT * FROM dual
+db.executeScript("TRUNCATE TABLE CUSTOMERS;");
+const insAll = db.executeScript(`
+  INSERT ALL
+    INTO CUSTOMERS VALUES (1, 'Jhon', 'Weak', 56, 'USA')
+    INTO CUSTOMERS VALUES (2, 'Jhon', 'Weak', 56, 'USA')
+    INTO CUSTOMERS VALUES (3, 'Jhon', 'Weak', 56, 'USA')
+    INTO CUSTOMERS VALUES (4, 'Jhon', 'Weak', 56, 'USA')
+    INTO CUSTOMERS VALUES (5, 'Jhon', 'Weak', 56, 'USA')
+    INTO CUSTOMERS VALUES (6, 'Jhon', 'Weak', 56, 'USA')
+  SELECT * FROM dual;
+`);
+assertTest("INSERT ALL INTO CUSTOMERS ... SELECT * FROM dual inserts 6 rows", insAll[0].type === 'DML' && insAll[0].rowsAffected === 6 && insAll[0].message === '6 rows created.');
+assertTest("CUSTOMERS table has 6 rows after INSERT ALL", db.executeScript("SELECT * FROM CUSTOMERS;")[0].rows.length === 6);
+
+// 23.4 INSERT INTO ... SELECT and INSERT ALL across multiple tables
+db.executeScript(`
+  DROP TABLE CUSTOMERS_ARCHIVE;
+  DROP TABLE CUSTOMERS_VIP;
+  CREATE TABLE CUSTOMERS_ARCHIVE (id NUMBER, name VARCHAR2(30), country VARCHAR2(30));
+  CREATE TABLE CUSTOMERS_VIP (id NUMBER, age NUMBER);
+`);
+const insSel = db.executeScript("INSERT INTO CUSTOMERS_ARCHIVE (id, name, country) SELECT customer_id, first_name, country FROM CUSTOMERS WHERE customer_id <= 3;");
+assertTest("INSERT INTO ... SELECT inserts 3 matching rows", insSel[0].type === 'DML' && insSel[0].rowsAffected === 3);
+
+const insAllCond = db.executeScript(`
+  INSERT ALL
+    WHEN age >= 50 THEN
+      INTO CUSTOMERS_VIP VALUES (customer_id, age)
+    INTO CUSTOMERS_ARCHIVE (id, name, country) VALUES (customer_id, last_name, country)
+  SELECT customer_id, first_name, last_name, age, country FROM CUSTOMERS WHERE customer_id IN (4, 5);
+`);
+assertTest("Conditional INSERT ALL inserts into multiple target tables", insAllCond[0].type === 'DML' && insAllCond[0].rowsAffected === 4);
+
+// 23.5 Bulk UPDATE with IN, CASE WHEN, and atomicity
+const updIn = db.executeScript("UPDATE CUSTOMERS SET country = 'UK' WHERE customer_id IN (1, 2, 3);");
+assertTest("Bulk UPDATE with IN updates 3 rows", updIn[0].type === 'DML' && updIn[0].rowsAffected === 3);
+
+const updCase = db.executeScript(`
+  UPDATE CUSTOMERS
+  SET age = CASE customer_id
+    WHEN 1 THEN 21
+    WHEN 2 THEN 22
+    ELSE age + 1
+  END
+  WHERE customer_id IN (1, 2, 3, 4);
+`);
+assertTest("Bulk UPDATE with CASE WHEN updates 4 rows", updCase[0].type === 'DML' && updCase[0].rowsAffected === 4);
+const custAfterCase = db.executeScript("SELECT customer_id, age, country FROM CUSTOMERS WHERE customer_id IN (1, 2, 3, 4) ORDER BY customer_id ASC;")[0].rows;
+assertTest("Bulk UPDATE with CASE WHEN sets distinct per-row values",
+  custAfterCase[0].AGE === 21 && custAfterCase[1].AGE === 22 && custAfterCase[2].AGE === 57 && custAfterCase[3].AGE === 57 && custAfterCase[0].COUNTRY === 'UK'
+);
+
+const updSubq = db.executeScript("UPDATE CUSTOMERS SET first_name = 'VIP' WHERE customer_id IN (SELECT id FROM CUSTOMERS_VIP);");
+assertTest("Bulk UPDATE with IN (SELECT ...) updates matching rows (2 rows)", updSubq[0].type === 'DML' && updSubq[0].rowsAffected === 2);
+
+const updPkFail = db.executeScript("UPDATE CUSTOMERS SET customer_id = 99 WHERE customer_id IN (1, 2);");
+assertTest("Bulk UPDATE causing intra-batch PK duplicate throws ORA-00001 and rolls back", updPkFail[0].type === 'ERROR' && updPkFail[0].error.code === 'ORA-00001');
+
+// 23.6 Bulk DELETE with IN, BETWEEN, and subquery
+const delSubq = db.executeScript("DELETE FROM CUSTOMERS WHERE customer_id IN (SELECT id FROM CUSTOMERS_VIP);");
+assertTest("Bulk DELETE with IN (SELECT ...) deletes 2 rows", delSubq[0].type === 'DML' && delSubq[0].rowsAffected === 2);
+
+const delIn = db.executeScript("DELETE FROM CUSTOMERS WHERE customer_id IN (1, 2);");
+assertTest("Bulk DELETE with IN deletes 2 rows", delIn[0].type === 'DML' && delIn[0].rowsAffected === 2);
+
+const delEmptySubq = db.executeScript("DELETE FROM CUSTOMERS WHERE customer_id IN (SELECT id FROM CUSTOMERS_VIP WHERE age > 999);");
+assertTest("Bulk DELETE with empty IN (SELECT ...) deletes 0 rows safely", delEmptySubq[0].type === 'DML' && delEmptySubq[0].rowsAffected === 0);
+
+const delAll = db.executeScript("DELETE CUSTOMERS;");
+assertTest("DELETE without FROM removes remaining 2 rows", delAll[0].type === 'DML' && delAll[0].rowsAffected === 2 && db.executeScript("SELECT * FROM CUSTOMERS;")[0].rows.length === 0);
+
+db.executeScript("DROP TABLE CUSTOMERS; DROP TABLE CUSTOMERS_ARCHIVE; DROP TABLE CUSTOMERS_VIP;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

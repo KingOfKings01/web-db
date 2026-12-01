@@ -2408,18 +2408,29 @@ export class OracleDatabase {
     throw new OracleError('ORA-00900', 'invalid REVOKE statement syntax');
   }
 
-  checkUniqueConstraints(tableName, newRow, excludeRow = null) {
+  checkUniqueConstraints(tableName, newRow, excludeRows = null, extraRows = []) {
     const indexes = this.getIndexes();
     const uniqueIndexes = Object.values(indexes).filter(idx => idx.tableName === tableName && idx.isUnique);
     const table = this.getTable(tableName);
     if (!table || uniqueIndexes.length === 0) return;
 
+    const excludeSet = excludeRows instanceof Set
+      ? excludeRows
+      : (excludeRows ? new Set([excludeRows]) : null);
+
+    const rowsToCheck = [];
+    for (const r of table.rows) {
+      if (!excludeSet || !excludeSet.has(r)) rowsToCheck.push(r);
+    }
+    for (const r of extraRows) {
+      rowsToCheck.push(r);
+    }
+
     for (const idx of uniqueIndexes) {
       const allNull = idx.columns.every(c => newRow[c.name] === null || newRow[c.name] === undefined);
       if (allNull) continue;
 
-      const duplicate = table.rows.some(existing => {
-        if (excludeRow && existing === excludeRow) return false;
+      const duplicate = rowsToCheck.some(existing => {
         return idx.columns.every(c => {
           const v1 = existing[c.name];
           const v2 = newRow[c.name];
@@ -2436,29 +2447,71 @@ export class OracleDatabase {
     }
   }
 
-  // DML: INSERT, UPDATE, DELETE
-  execInsert(sql) {
-    const match = sql.match(/^INSERT\s+INTO\s+([a-zA-Z0-9_$#]+)(?:\s*\(([^)]+)\))?\s*VALUES\s*\(([\s\S]+)\)$/i);
-    if (!match) {
-      throw new OracleError('ORA-00928', 'missing SELECT or VALUES keyword in INSERT');
+  splitValueTuples(str) {
+    const trimmed = str.trim();
+    if (!trimmed) {
+      throw new OracleError('ORA-00936', 'missing expression');
+    }
+    const tuples = [];
+    let i = 0;
+
+    while (i < trimmed.length) {
+      while (i < trimmed.length && /\s/.test(trimmed[i])) i++;
+      if (i >= trimmed.length) break;
+
+      if (trimmed[i] !== '(') {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+
+      const start = i + 1;
+      let depth = 1;
+      let inSingle = false;
+      let inDouble = false;
+      i++;
+
+      while (i < trimmed.length && depth > 0) {
+        const ch = trimmed[i];
+        if (ch === "'" && !inDouble) {
+          if (inSingle && trimmed[i + 1] === "'") i++;
+          else inSingle = !inSingle;
+        } else if (ch === '"' && !inSingle) {
+          inDouble = !inDouble;
+        } else if (!inSingle && !inDouble) {
+          if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+        }
+        i++;
+      }
+
+      if (depth !== 0) {
+        throw new OracleError('ORA-00907', 'missing right parenthesis');
+      }
+
+      tuples.push(trimmed.slice(start, i - 1));
+
+      while (i < trimmed.length && /\s/.test(trimmed[i])) i++;
+      if (i < trimmed.length) {
+        if (trimmed[i] === ',') {
+          i++;
+          while (i < trimmed.length && /\s/.test(trimmed[i])) i++;
+          if (i >= trimmed.length) {
+            throw new OracleError('ORA-00936', 'missing expression');
+          }
+        } else {
+          throw new OracleError('ORA-00933', 'SQL command not properly ended');
+        }
+      }
     }
 
-    const tableName = match[1].toUpperCase();
-    const table = this.getTable(tableName);
-    if (!table) {
-      throw new OracleError('ORA-00942', 'table or view does not exist');
+    if (tuples.length === 0) {
+      throw new OracleError('ORA-00936', 'missing expression');
     }
+    return tuples;
+  }
 
-    const rawCols = match[2] ? match[2].split(',').map(c => c.trim().toUpperCase()) : null;
-    const rawVals = this.splitValuesList(match[3]);
-
-    let targetCols = rawCols;
-    if (!targetCols) {
-      targetCols = table.columns.map(c => c.name);
-    }
-
-    if (targetCols.length !== rawVals.length) {
-      if (targetCols.length < rawVals.length) {
+  buildValidatedInsertRow(table, tableName, targetCols, valuesList, sourceRow = null, pendingRows = []) {
+    if (targetCols.length !== valuesList.length) {
+      if (targetCols.length < valuesList.length) {
         throw new OracleError('ORA-00913', 'too many values');
       } else {
         throw new OracleError('ORA-00947', 'not enough values');
@@ -2477,58 +2530,461 @@ export class OracleDatabase {
         throw new OracleError('ORA-00904', `"${colName}": invalid identifier`);
       }
 
-      const parsedVal = this.parseLiteralValue(rawVals[i], colMeta);
+      let parsedVal;
+      if (sourceRow !== null) {
+        const rawItem = valuesList[i];
+        if (typeof rawItem === 'string' && sourceRow.__IS_EXPRESSION_ROW__) {
+          const exprTrimmed = rawItem.trim();
+          if (/^default$/i.test(exprTrimmed)) {
+            parsedVal = (colMeta.hasDefault && colMeta.defaultValue !== undefined) ? colMeta.defaultValue : null;
+          } else {
+            try {
+              parsedVal = this.evaluateExpression(exprTrimmed, sourceRow.data);
+            } catch (e) {
+              if (e instanceof OracleError && e.code === 'ORA-00904') {
+                throw new OracleError('ORA-00984', 'column not allowed here');
+              }
+              throw e;
+            }
+          }
+        } else {
+          parsedVal = rawItem;
+        }
+      } else {
+        parsedVal = this.parseLiteralValue(valuesList[i], colMeta);
+      }
 
       if (parsedVal === null && !colMeta.nullable) {
         throw new OracleError('ORA-01400', `cannot insert NULL into ("STUDENT"."${tableName}"."${colName}")`);
       }
 
-      if (parsedVal !== null && colMeta.type.includes('NUMBER')) {
+      if (parsedVal !== null && parsedVal !== undefined && colMeta.type.includes('NUMBER')) {
         if (typeof parsedVal !== 'number' && isNaN(Number(parsedVal))) {
           throw new OracleError('ORA-01722', 'invalid number');
         }
         newRow[colName] = Number(parsedVal);
-      } else if (parsedVal !== null && colMeta.type.includes('BOOL')) {
+      } else if (parsedVal !== null && parsedVal !== undefined && colMeta.type.includes('BOOL')) {
         newRow[colName] = (parsedVal === true || parsedVal === 1 || String(parsedVal).toLowerCase() === 'true') ? 1 : 0;
       } else {
-        newRow[colName] = parsedVal;
+        newRow[colName] = parsedVal === undefined ? null : parsedVal;
       }
     }
 
     // Validate NOT NULL constraints for all columns (including omitted ones without default)
     for (const col of table.columns) {
-      if (newRow[col.name] === null && !col.nullable) {
+      if ((newRow[col.name] === null || newRow[col.name] === undefined) && !col.nullable) {
         throw new OracleError('ORA-01400', `cannot insert NULL into ("STUDENT"."${tableName}"."${col.name}")`);
       }
     }
 
-    // Check primary key constraint
+    // Check primary key constraint against existing and staged rows
     const pkCols = table.columns.filter(c => c.isPk);
     if (pkCols.length > 0) {
-      const duplicate = table.rows.some(existing => {
-        return pkCols.every(pk => existing[pk.name] === newRow[pk.name]);
-      });
-      if (duplicate) {
+      const checkDup = (existing) => pkCols.every(pk => existing[pk.name] === newRow[pk.name]);
+      if (table.rows.some(checkDup) || pendingRows.some(checkDup)) {
         throw new OracleError('ORA-00001', `unique constraint (${tableName}_PK) violated`);
       }
     }
 
-    // Check unique index constraints
-    this.checkUniqueConstraints(tableName, newRow);
+    // Check unique index constraints against existing and staged rows
+    this.checkUniqueConstraints(tableName, newRow, null, pendingRows);
 
-    table.rows.push(newRow);
+    return newRow;
+  }
+
+  findTopLevelKeywordIndex(str, keywordRegex) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && str[i + 1] === "'") i++;
+        else inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+      if (ch === '(') {
+        depth++;
+        continue;
+      }
+      if (ch === ')') {
+        if (depth > 0) depth--;
+        continue;
+      }
+      if (depth === 0) {
+        const prevCh = i > 0 ? str[i - 1] : ' ';
+        if (!/[a-zA-Z0-9_$#]/.test(prevCh)) {
+          const slice = str.slice(i);
+          if (keywordRegex.test(slice)) {
+            return i;
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
+  parseIntoClausesSegment(segment) {
+    const clauses = [];
+    let rest = segment.trim();
+
+    while (rest.length > 0) {
+      const intoMatch = rest.match(/^INTO\s+([a-zA-Z0-9_$#]+)\s*/i);
+      if (!intoMatch) {
+        throw new OracleError('ORA-00928', 'missing SELECT or VALUES keyword in INSERT');
+      }
+      const tableName = intoMatch[1].toUpperCase();
+      rest = rest.slice(intoMatch[0].length).trim();
+
+      let rawCols = null;
+      if (rest.startsWith('(')) {
+        const tupleEnd = this.findMatchingParen(rest, 0);
+        if (tupleEnd === -1) throw new OracleError('ORA-00907', 'missing right parenthesis');
+        rawCols = rest.slice(1, tupleEnd).split(',').map(c => c.trim().toUpperCase());
+        rest = rest.slice(tupleEnd + 1).trim();
+      }
+
+      let valuesExprs = null;
+      const valuesMatch = rest.match(/^VALUES\s*\(/i);
+      if (valuesMatch) {
+        const openIdx = rest.indexOf('(');
+        const closeIdx = this.findMatchingParen(rest, openIdx);
+        if (closeIdx === -1) throw new OracleError('ORA-00907', 'missing right parenthesis');
+        const inner = rest.slice(openIdx + 1, closeIdx);
+        valuesExprs = this.splitValuesList(inner);
+        rest = rest.slice(closeIdx + 1).trim();
+      }
+
+      clauses.push({ tableName, rawCols, valuesExprs });
+    }
+
+    return clauses;
+  }
+
+  findMatchingParen(str, openIdx) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = openIdx; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && str[i + 1] === "'") i++;
+        else inSingle = !inSingle;
+      } else if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  execInsertAll(sql) {
+    const match = sql.match(/^INSERT\s+(ALL|FIRST)\s+([\s\S]+)$/i);
+    if (!match) {
+      throw new OracleError('ORA-00928', 'missing SELECT or VALUES keyword in INSERT');
+    }
+
+    const mode = match[1].toUpperCase();
+    const body = match[2].trim();
+
+    // Find the trailing top-level SELECT or WITH subquery
+    const selectIdx = this.findTopLevelKeywordIndex(body, /^(?:SELECT|WITH)\b/i);
+    if (selectIdx <= 0) {
+      throw new OracleError('ORA-00928', 'missing SELECT keyword in INSERT ALL');
+    }
+
+    const intoSection = body.slice(0, selectIdx).trim();
+    const selectQuery = body.slice(selectIdx).trim();
+
+    const selectRes = this.execSelect(selectQuery);
+
+    // Check if conditional (WHEN ... THEN INTO ...) or unconditional (INTO ... INTO ...)
+    const isConditional = /^WHEN\b/i.test(intoSection);
+    let branches = [];
+    let elseClauses = [];
+
+    if (!isConditional) {
+      branches.push({ condition: null, clauses: this.parseIntoClausesSegment(intoSection) });
+    } else {
+      let rem = intoSection;
+      while (rem.length > 0) {
+        if (/^ELSE\b/i.test(rem)) {
+          rem = rem.replace(/^ELSE\s+/i, '').trim();
+          elseClauses = this.parseIntoClausesSegment(rem);
+          break;
+        }
+        const whenMatch = rem.match(/^WHEN\s+([\s\S]+?)\s+THEN\s+/i);
+        if (!whenMatch) {
+          throw new OracleError('ORA-00926', 'missing VALUES keyword');
+        }
+        const cond = whenMatch[1].trim();
+        rem = rem.slice(whenMatch[0].length).trim();
+
+        const nextBranchIdx = this.findTopLevelKeywordIndex(rem, /^(?:WHEN|ELSE)\b/i);
+        const branchBody = nextBranchIdx === -1 ? rem : rem.slice(0, nextBranchIdx).trim();
+        rem = nextBranchIdx === -1 ? '' : rem.slice(nextBranchIdx).trim();
+
+        branches.push({
+          condition: cond,
+          clauses: this.parseIntoClausesSegment(branchBody)
+        });
+      }
+    }
+
+    const pendingByTable = new Map();
+    const tableCache = new Map();
+    let totalInserted = 0;
+
+    const stageClause = (clause, srcRow) => {
+      const table = tableCache.get(clause.tableName) || this.getTable(clause.tableName);
+      if (!table) {
+        throw new OracleError('ORA-00942', 'table or view does not exist');
+      }
+      tableCache.set(clause.tableName, table);
+
+      const targetCols = clause.rawCols || table.columns.map(c => c.name);
+      const pendingList = pendingByTable.get(clause.tableName) || [];
+
+      let rowToBuild;
+      if (clause.valuesExprs) {
+        rowToBuild = this.buildValidatedInsertRow(
+          table,
+          clause.tableName,
+          targetCols,
+          clause.valuesExprs,
+          { __IS_EXPRESSION_ROW__: true, data: srcRow },
+          pendingList
+        );
+      } else {
+        const directVals = selectRes.columns.map(c => srcRow[c]);
+        rowToBuild = this.buildValidatedInsertRow(
+          table,
+          clause.tableName,
+          targetCols,
+          directVals,
+          { __IS_EXPRESSION_ROW__: false },
+          pendingList
+        );
+      }
+
+      pendingList.push(rowToBuild);
+      pendingByTable.set(clause.tableName, pendingList);
+      totalInserted++;
+    };
+
+    for (const srcRow of selectRes.rows) {
+      let matchedAny = false;
+      for (const br of branches) {
+        if (!br.condition || this.evaluateWhereCondition(srcRow, br.condition)) {
+          matchedAny = true;
+          for (const clause of br.clauses) {
+            stageClause(clause, srcRow);
+          }
+          if (mode === 'FIRST') break;
+        }
+      }
+      if (isConditional && !matchedAny && elseClauses.length > 0) {
+        for (const clause of elseClauses) {
+          stageClause(clause, srcRow);
+        }
+      }
+    }
+
+    for (const [tName, rowsToAdd] of pendingByTable.entries()) {
+      const table = tableCache.get(tName);
+      table.rows.push(...rowsToAdd);
+    }
+
+    this.notifyChange();
+    return {
+      type: 'DML',
+      command: sql,
+      message: `${totalInserted} row${totalInserted === 1 ? '' : 's'} created.`,
+      rowsAffected: totalInserted
+    };
+  }
+
+  // DML: INSERT, UPDATE, DELETE
+  execInsert(sql) {
+    const clean = sql.trim();
+
+    if (/^INSERT\s+(?:ALL|FIRST)\b/i.test(clean)) {
+      return this.execInsertAll(clean);
+    }
+
+    // Extract target table and optional column list
+    const headMatch = clean.match(/^INSERT\s+INTO\s+([a-zA-Z0-9_$#]+)\s*/i);
+    if (!headMatch) {
+      throw new OracleError('ORA-00928', 'missing SELECT or VALUES keyword in INSERT');
+    }
+
+    const tableName = headMatch[1].toUpperCase();
+    const table = this.getTable(tableName);
+    if (!table) {
+      throw new OracleError('ORA-00942', 'table or view does not exist');
+    }
+
+    let rest = clean.slice(headMatch[0].length).trim();
+    let rawCols = null;
+
+    if (rest.startsWith('(')) {
+      const colCloseIdx = this.findMatchingParen(rest, 0);
+      if (colCloseIdx === -1) {
+        throw new OracleError('ORA-00907', 'missing right parenthesis');
+      }
+      rawCols = rest.slice(1, colCloseIdx).split(',').map(c => c.trim().toUpperCase());
+      rest = rest.slice(colCloseIdx + 1).trim();
+    }
+
+    const targetCols = rawCols || table.columns.map(c => c.name);
+
+    // 1. INSERT INTO table [(cols)] SELECT ... / WITH ...
+    if (/^(?:SELECT|WITH)\b/i.test(rest)) {
+      const selectRes = this.execSelect(rest);
+      const pendingRows = [];
+      for (const srcRow of selectRes.rows) {
+        const directVals = selectRes.columns.map(c => srcRow[c]);
+        const newRow = this.buildValidatedInsertRow(
+          table,
+          tableName,
+          targetCols,
+          directVals,
+          { __IS_EXPRESSION_ROW__: false },
+          pendingRows
+        );
+        pendingRows.push(newRow);
+      }
+
+      table.rows.push(...pendingRows);
+      this.notifyChange();
+      return {
+        type: 'DML',
+        command: sql,
+        message: `${pendingRows.length} row${pendingRows.length === 1 ? '' : 's'} created.`,
+        rowsAffected: pendingRows.length
+      };
+    }
+
+    // 2. INSERT INTO table [(cols)] VALUES (...), (...), ...
+    const valuesMatch = rest.match(/^VALUES\s*([\s\S]+)$/i);
+    if (!valuesMatch) {
+      throw new OracleError('ORA-00928', 'missing SELECT or VALUES keyword in INSERT');
+    }
+
+    const tuples = this.splitValueTuples(valuesMatch[1]);
+    const pendingRows = [];
+
+    for (const tupleInner of tuples) {
+      const rawVals = this.splitValuesList(tupleInner);
+      const newRow = this.buildValidatedInsertRow(table, tableName, targetCols, rawVals, null, pendingRows);
+      pendingRows.push(newRow);
+    }
+
+    table.rows.push(...pendingRows);
     this.notifyChange();
 
     return {
       type: 'DML',
       command: sql,
-      message: '1 row created.',
-      rowsAffected: 1
+      message: `${pendingRows.length} row${pendingRows.length === 1 ? '' : 's'} created.`,
+      rowsAffected: pendingRows.length
     };
   }
 
+  resolveWhereSubqueries(condition) {
+    if (!condition || !/\bSELECT\b/i.test(condition)) return condition;
+
+    let cond = condition;
+    let safety = 0;
+
+    // 1. Resolve IN (SELECT ...) and NOT IN (SELECT ...) using balanced parentheses
+    while (safety < 20) {
+      safety++;
+      const inSelectRegex = /\b(NOT\s+)?IN\s*\(\s*(SELECT\b)/i;
+      const m = inSelectRegex.exec(cond);
+      if (!m) break;
+
+      const openParenIdx = cond.indexOf('(', m.index);
+      const closeParenIdx = this.findMatchingParen(cond, openParenIdx);
+      if (closeParenIdx === -1) break;
+
+      const subSelect = cond.slice(openParenIdx + 1, closeParenIdx).trim();
+      const subRes = this.execSelect(subSelect);
+      const subCol = subRes.columns[0];
+      const subVals = subRes.rows.map(r => r[subCol]);
+
+      let replacement;
+      const isNot = !!m[1];
+      if (subVals.length === 0) {
+        // SQL semantics: x IN (empty) is always FALSE, x NOT IN (empty) is always TRUE
+        replacement = isNot ? '__SQL_TRUE__' : '__SQL_FALSE__';
+        // Find left-hand operand start inside current logical clause
+        const fullMatch = cond.slice(m.index, closeParenIdx + 1);
+        const before = cond.slice(0, m.index);
+        const clauseBreak = Math.max(
+          before.toUpperCase().lastIndexOf(' AND '),
+          before.toUpperCase().lastIndexOf(' OR '),
+          before.lastIndexOf('(')
+        );
+        const lhsStart = clauseBreak === -1 ? 0 : (clauseBreak + (before.slice(clauseBreak).match(/^(?:\s+AND\s+|\s+OR\s+|\()/i)?.[0].length || 1));
+        cond = cond.slice(0, lhsStart) + replacement + cond.slice(closeParenIdx + 1);
+        continue;
+      }
+
+      const formattedList = subVals.map(v => {
+        if (v === null || v === undefined) return 'NULL';
+        if (typeof v === 'number') return String(v);
+        if (typeof v === 'boolean') return v ? '1' : '0';
+        return `'${String(v).replace(/'/g, "''")}'`;
+      }).join(', ');
+
+      cond = cond.slice(0, openParenIdx) + `(${formattedList})` + cond.slice(closeParenIdx + 1);
+    }
+
+    // 2. Resolve scalar subqueries like col = (SELECT MAX(id) FROM t)
+    safety = 0;
+    while (safety < 20) {
+      safety++;
+      const scalarRegex = /(?:<=|>=|!=|<>|=|<|>)\s*\(\s*(SELECT\b)/i;
+      const m = scalarRegex.exec(cond);
+      if (!m) break;
+
+      const openParenIdx = cond.indexOf('(', m.index);
+      const closeParenIdx = this.findMatchingParen(cond, openParenIdx);
+      if (closeParenIdx === -1) break;
+
+      const subSelect = cond.slice(openParenIdx + 1, closeParenIdx).trim();
+      const subRes = this.execSelect(subSelect);
+      if (subRes.rows.length > 1) {
+        throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
+      }
+      const val = subRes.rows.length === 0 ? null : subRes.rows[0][subRes.columns[0]];
+      let formattedVal;
+      if (val === null || val === undefined) formattedVal = 'NULL';
+      else if (typeof val === 'number') formattedVal = String(val);
+      else if (typeof val === 'boolean') formattedVal = val ? '1' : '0';
+      else formattedVal = `'${String(val).replace(/'/g, "''")}'`;
+
+      cond = cond.slice(0, openParenIdx) + formattedVal + cond.slice(closeParenIdx + 1);
+    }
+
+    return cond;
+  }
+
   execUpdate(sql) {
-    const match = sql.match(/^UPDATE\s+([a-zA-Z0-9_$#]+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+))?$/i);
+    const clean = sql.trim();
+    const match = clean.match(/^UPDATE\s+([a-zA-Z0-9_$#]+)\s+SET\s+([\s\S]+)$/i);
     if (!match) {
       throw new OracleError('ORA-00971', 'missing SET keyword');
     }
@@ -2537,60 +2993,122 @@ export class OracleDatabase {
     const table = this.getTable(tableName);
     if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
 
-    const setAssignmentsRaw = match[2];
-    const whereClause = match[3] ? match[3].trim() : null;
+    const afterSet = match[2].trim();
+    const whereIdx = this.findTopLevelKeywordIndex(afterSet, /^WHERE\b/i);
+    const setAssignmentsRaw = whereIdx === -1 ? afterSet : afterSet.slice(0, whereIdx).trim();
+    const rawWhereClause = whereIdx === -1 ? null : afterSet.slice(whereIdx).replace(/^WHERE\s+/i, '').trim();
+    const whereClause = rawWhereClause ? this.resolveWhereSubqueries(rawWhereClause) : null;
 
-    const assignments = this.splitCommaExpressions(setAssignmentsRaw).map(a => {
+    // Support both SET col = expr and multi-column SET (c1, c2) = (SELECT x, y FROM ...)
+    const assignments = [];
+    for (const a of this.splitCommaExpressions(setAssignmentsRaw)) {
+      const multiColMatch = a.match(/^\(([^)]+)\)\s*=\s*\(([\s\S]+)\)$/);
+      if (multiColMatch) {
+        const cols = multiColMatch[1].split(',').map(c => c.trim().replace(/^"|"$/g, '').toUpperCase());
+        const subSql = multiColMatch[2].trim();
+        if (/^SELECT\b/i.test(subSql)) {
+          const subRes = this.execSelect(subSql);
+          if (subRes.rows.length > 1) throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
+          if (subRes.columns.length !== cols.length) throw new OracleError('ORA-00913', 'too many values');
+          const src = subRes.rows[0] || {};
+          cols.forEach((c, idx) => {
+            const v = subRes.rows.length === 0 ? null : src[subRes.columns[idx]];
+            const exprStr = v === null || v === undefined ? 'NULL' : (typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`);
+            assignments.push({ col: c, expr: exprStr });
+          });
+          continue;
+        }
+      }
+
       const eqIdx = a.indexOf('=');
       if (eqIdx === -1) throw new OracleError('ORA-00927', 'missing equal sign');
-      const col = a.substring(0, eqIdx).trim().toUpperCase();
+      const col = a.substring(0, eqIdx).trim().replace(/^"|"$/g, '').toUpperCase();
       const expr = a.substring(eqIdx + 1).trim();
-      return { col, expr };
-    });
+      assignments.push({ col, expr });
+    }
 
-    let updatedCount = 0;
-    for (const row of table.rows) {
+    // Validate column existence upfront even if 0 rows match
+    for (const assign of assignments) {
+      if (!table.columns.find(c => c.name === assign.col)) {
+        throw new OracleError('ORA-00904', `"${assign.col}": invalid identifier`);
+      }
+    }
+
+    // Stage all updates first for atomicity across multi-row updates
+    const stagedRows = [];
+    const updatedIndices = [];
+
+    for (let idx = 0; idx < table.rows.length; idx++) {
+      const row = table.rows[idx];
       if (!whereClause || this.evaluateWhereCondition(row, whereClause)) {
         const tempRow = { ...row };
         for (const assign of assignments) {
           const colMeta = table.columns.find(c => c.name === assign.col);
-          if (!colMeta) {
-            throw new OracleError('ORA-00904', `"${assign.col}": invalid identifier`);
-          }
           let val;
-          if (/^default$/i.test(assign.expr.trim())) {
+          const exprTrim = assign.expr.trim();
+          if (/^default$/i.test(exprTrim)) {
             val = (colMeta.hasDefault && colMeta.defaultValue !== undefined) ? colMeta.defaultValue : null;
+          } else if (/^\(\s*SELECT\b[\s\S]+\)$/i.test(exprTrim)) {
+            const subRes = this.execSelect(exprTrim.slice(1, -1).trim());
+            if (subRes.rows.length > 1) throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
+            val = subRes.rows.length === 0 ? null : subRes.rows[0][subRes.columns[0]];
           } else {
             val = this.evaluateExpression(assign.expr, row);
           }
-          if (val === null && !colMeta.nullable) {
+
+          if ((val === null || val === undefined) && !colMeta.nullable) {
             throw new OracleError('ORA-01407', `cannot update ("STUDENT"."${tableName}"."${assign.col}") to NULL`);
           }
-          if (val !== null && colMeta.type.includes('BOOL')) {
+          if (val !== null && val !== undefined && colMeta.type.includes('NUMBER')) {
+            if (typeof val !== 'number' && isNaN(Number(val))) {
+              throw new OracleError('ORA-01722', 'invalid number');
+            }
+            val = Number(val);
+          } else if (val !== null && val !== undefined && colMeta.type.includes('BOOL')) {
             val = (val === true || val === 1 || String(val).toLowerCase() === 'true') ? 1 : 0;
           }
-          tempRow[assign.col] = val;
+          tempRow[assign.col] = val === undefined ? null : val;
         }
-
-        // Check primary key constraint
-        const pkCols = table.columns.filter(c => c.isPk);
-        if (pkCols.length > 0) {
-          const pkDuplicate = table.rows.some(existing => {
-            if (existing === row) return false;
-            return pkCols.every(pk => existing[pk.name] === tempRow[pk.name]);
-          });
-          if (pkDuplicate) {
-            throw new OracleError('ORA-00001', `unique constraint (${tableName}_PK) violated`);
-          }
-        }
-
-        // Check unique index constraints
-        this.checkUniqueConstraints(tableName, tempRow, row);
-
-        Object.assign(row, tempRow);
-        updatedCount++;
+        stagedRows.push(tempRow);
+        updatedIndices.push(idx);
+      } else {
+        stagedRows.push(row);
       }
     }
+
+    // Validate PK and unique index constraints against the full post-update table state
+    const pkCols = table.columns.filter(c => c.isPk);
+    if (pkCols.length > 0) {
+      const seenPk = new Set();
+      for (const r of stagedRows) {
+        const key = JSON.stringify(pkCols.map(pk => r[pk.name]));
+        if (seenPk.has(key)) {
+          throw new OracleError('ORA-00001', `unique constraint (${tableName}_PK) violated`);
+        }
+        seenPk.add(key);
+      }
+    }
+
+    const indexes = this.getIndexes();
+    const uniqueIndexes = Object.values(indexes).filter(idx => idx.tableName === tableName && idx.isUnique);
+    for (const uniqIdx of uniqueIndexes) {
+      const seenKeys = new Set();
+      for (const r of stagedRows) {
+        const allNull = uniqIdx.columns.every(c => r[c.name] === null || r[c.name] === undefined);
+        if (allNull) continue;
+        const key = JSON.stringify(uniqIdx.columns.map(c => r[c.name] ?? null));
+        if (seenKeys.has(key)) {
+          throw new OracleError('ORA-00001', `unique constraint (${uniqIdx.name}) violated`);
+        }
+        seenKeys.add(key);
+      }
+    }
+
+    // Commit staged updates atomically
+    for (const idx of updatedIndices) {
+      Object.assign(table.rows[idx], stagedRows[idx]);
+    }
+    const updatedCount = updatedIndices.length;
 
     this.notifyChange();
     return {
@@ -2602,16 +3120,29 @@ export class OracleDatabase {
   }
 
   execDelete(sql) {
-    const match = sql.match(/^DELETE\s+(?:FROM\s+)?([a-zA-Z0-9_$#]+)(?:\s+WHERE\s+([\s\S]+))?$/i);
-    if (!match) {
+    const clean = sql.trim();
+    const headMatch = clean.match(/^DELETE\s+(?:FROM\s+)?([a-zA-Z0-9_$#]+)\s*([\s\S]*)$/i);
+    if (!headMatch) {
       throw new OracleError('ORA-00900', 'invalid DELETE command');
     }
 
-    const tableName = match[1].toUpperCase();
+    const tableName = headMatch[1].toUpperCase();
     const table = this.getTable(tableName);
     if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
 
-    const whereClause = match[2] ? match[2].trim() : null;
+    const rest = headMatch[2].trim();
+    let whereClause = null;
+    if (rest) {
+      if (!/^WHERE\b/i.test(rest)) {
+        throw new OracleError('ORA-00933', 'SQL command not properly ended');
+      }
+      const rawWhere = rest.replace(/^WHERE\s+/i, '').trim();
+      if (!rawWhere) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+      whereClause = this.resolveWhereSubqueries(rawWhere);
+    }
+
     const initialCount = table.rows.length;
 
     if (!whereClause) {
@@ -2747,7 +3278,8 @@ export class OracleDatabase {
     let dataset = this.resolveFromClause(fromPart);
 
     if (wherePart) {
-      dataset = dataset.filter(row => this.evaluateWhereCondition(row, wherePart));
+      const resolvedWhere = this.resolveWhereSubqueries(wherePart);
+      dataset = dataset.filter(row => this.evaluateWhereCondition(row, resolvedWhere));
     }
 
     const selectExpressions = this.parseSelectColumns(colsPart);
@@ -3728,10 +4260,133 @@ export class OracleDatabase {
     return this.evaluateExpressionWithMeta(expr, row).value;
   }
 
+  evalCaseExpression(trimmed, row) {
+    // Parse CASE ... [WHEN ... THEN ...] [ELSE ...] END respecting nested CASE, parens, and quotes
+    const body = trimmed.replace(/^CASE\b/i, '').replace(/\bEND$/i, '').trim();
+
+    const findNextTopKeyword = (str, startIdx, kwRegex) => {
+      let parenDepth = 0;
+      let caseDepth = 0;
+      let inSingle = false;
+      let inDouble = false;
+
+      for (let i = startIdx; i < str.length; i++) {
+        const ch = str[i];
+        if (ch === "'" && !inDouble) {
+          if (inSingle && str[i + 1] === "'") i++;
+          else inSingle = !inSingle;
+          continue;
+        }
+        if (ch === '"' && !inSingle) {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (inSingle || inDouble) continue;
+        if (ch === '(') { parenDepth++; continue; }
+        if (ch === ')') { if (parenDepth > 0) parenDepth--; continue; }
+
+        if (parenDepth === 0) {
+          const prevCh = i > 0 ? str[i - 1] : ' ';
+          if (!/[a-zA-Z0-9_$#]/.test(prevCh)) {
+            const slice = str.slice(i);
+            if (/^CASE\b/i.test(slice)) {
+              caseDepth++;
+              i += 3;
+              continue;
+            }
+            if (/^END\b/i.test(slice) && caseDepth > 0) {
+              caseDepth--;
+              i += 2;
+              continue;
+            }
+            if (caseDepth === 0 && kwRegex.test(slice)) {
+              return i;
+            }
+          }
+        }
+      }
+      return -1;
+    };
+
+    const firstWhenIdx = findNextTopKeyword(body, 0, /^WHEN\b/i);
+    if (firstWhenIdx === -1) {
+      throw new OracleError('ORA-00905', 'missing keyword');
+    }
+
+    const switchTargetExpr = firstWhenIdx > 0 ? body.slice(0, firstWhenIdx).trim() : null;
+    const switchTargetVal = switchTargetExpr ? this.evaluateExpression(switchTargetExpr, row) : null;
+
+    let cursor = firstWhenIdx;
+    while (cursor !== -1 && cursor < body.length) {
+      if (/^ELSE\b/i.test(body.slice(cursor))) {
+        const elseExpr = body.slice(cursor).replace(/^ELSE\s+/i, '').trim();
+        return this.evaluateExpressionWithMeta(elseExpr, row);
+      }
+
+      if (!/^WHEN\b/i.test(body.slice(cursor))) break;
+      const afterWhen = cursor + 4;
+      const thenIdx = findNextTopKeyword(body, afterWhen, /^THEN\b/i);
+      if (thenIdx === -1) throw new OracleError('ORA-00905', 'missing keyword');
+
+      const whenPart = body.slice(afterWhen, thenIdx).trim();
+      const afterThen = thenIdx + 4;
+      const nextClauseIdx = findNextTopKeyword(body, afterThen, /^(?:WHEN|ELSE)\b/i);
+      const resultExpr = (nextClauseIdx === -1 ? body.slice(afterThen) : body.slice(afterThen, nextClauseIdx)).trim();
+
+      let matched = false;
+      if (switchTargetExpr !== null) {
+        const whenVal = this.evaluateExpression(whenPart, row);
+        matched = (switchTargetVal !== null && switchTargetVal !== undefined && whenVal !== null && whenVal !== undefined && switchTargetVal === whenVal) ||
+                  (typeof switchTargetVal === 'number' && typeof whenVal === 'number' && switchTargetVal === whenVal);
+      } else {
+        matched = this.evalLogicalExpression(whenPart, row);
+      }
+
+      if (matched) {
+        return this.evaluateExpressionWithMeta(resultExpr, row);
+      }
+
+      cursor = nextClauseIdx;
+    }
+
+    return { value: null, isDate: false, dateObj: null, hasTime: false };
+  }
+
   evaluateExpressionWithMeta(expr, row) {
     const meta = (value, isDate = false, dateObj = null, hasTime = false) => ({ value, isDate, dateObj, hasTime });
     const trimmed = String(expr ?? '').trim();
     if (!trimmed) return meta(trimmed);
+
+    // 0. CASE ... END expression (ensure balanced outer CASE/END, not CASE ... END + 10)
+    if (/^CASE\b/i.test(trimmed) && /\bEND$/i.test(trimmed)) {
+      let pDepth = 0;
+      let cDepth = 0;
+      let inS = false;
+      let inD = false;
+      let outerEndIdx = -1;
+      for (let i = 0; i < trimmed.length; i++) {
+        const ch = trimmed[i];
+        if (ch === "'" && !inD) { if (inS && trimmed[i + 1] === "'") i++; else inS = !inS; continue; }
+        if (ch === '"' && !inS) { inD = !inD; continue; }
+        if (inS || inD) continue;
+        if (ch === '(') pDepth++;
+        else if (ch === ')' && pDepth > 0) pDepth--;
+        else if (pDepth === 0) {
+          const prev = i > 0 ? trimmed[i - 1] : ' ';
+          if (!/[a-zA-Z0-9_$#]/.test(prev)) {
+            const sl = trimmed.slice(i);
+            if (/^CASE\b/i.test(sl)) cDepth++;
+            else if (/^END\b/i.test(sl)) {
+              cDepth--;
+              if (cDepth === 0) { outerEndIdx = i + 3; break; }
+            }
+          }
+        }
+      }
+      if (outerEndIdx === trimmed.length) {
+        return this.evalCaseExpression(trimmed, row);
+      }
+    }
 
     // Strip redundant outer matching parentheses around expressions (quote-aware)
     if (trimmed.startsWith('(') && trimmed.endsWith(')') && !/^\(\s*SELECT\b/i.test(trimmed)) {
@@ -4172,18 +4827,7 @@ export class OracleDatabase {
 
   evaluateWhereCondition(row, condition) {
     if (!condition || !condition.trim()) return true;
-
-    let cond = condition;
-    const subqueryMatch = cond.match(/\bIN\s*\(\s*(SELECT[\s\S]+?)\s*\)/i);
-    if (subqueryMatch) {
-      const subSelect = subqueryMatch[1];
-      const subRes = this.execSelect(subSelect);
-      const subCol = subRes.columns[0];
-      const subVals = subRes.rows.map(r => r[subCol]);
-      const formattedList = subVals.map(v => typeof v === 'string' ? `'${v}'` : String(v)).join(', ');
-      cond = cond.replace(subqueryMatch[0], `IN (${formattedList})`);
-    }
-
+    const cond = this.resolveWhereSubqueries(condition);
     return this.evalLogicalExpression(cond.trim(), row);
   }
 
@@ -4199,6 +4843,9 @@ export class OracleDatabase {
     }
 
     let trimmed = str.trim();
+
+    if (trimmed === '__SQL_TRUE__') return true;
+    if (trimmed === '__SQL_FALSE__') return false;
 
     if (/^NOT\s+/i.test(trimmed)) {
       return !this.evalLogicalExpression(trimmed.slice(4).trim(), row);
@@ -4248,9 +4895,20 @@ export class OracleDatabase {
     if (inMatch) {
       const val = this.evaluateExpression(inMatch[1], row);
       const isNot = !!inMatch[2];
-      const listVals = this.splitValuesList(inMatch[3]).map(v => this.parseLiteralValue(v));
-      const has = listVals.some(lv => lv == val);
-      return isNot ? !has : has;
+      if (val === null || val === undefined) return false;
+      const listVals = this.splitValuesList(inMatch[3]).map(v => this.evaluateExpression(v, row));
+      const hasNull = listVals.some(lv => lv === null || lv === undefined);
+      const has = listVals.some(lv => {
+        if (lv === null || lv === undefined) return false;
+        if (typeof val === 'number' && typeof lv === 'number') return val === lv;
+        if (String(val) === '' || String(lv) === '') return String(val) === String(lv);
+        return lv == val;
+      });
+      if (isNot) {
+        if (hasNull && !has) return false;
+        return !has;
+      }
+      return has;
     }
 
     const likeMatch = trimmed.match(/^([\s\S]+?)\s+(NOT\s+)?LIKE\s*'([\s\S]*?)'(?:\s+ESCAPE\s*'([\s\S]*?)')?$/i);
