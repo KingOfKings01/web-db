@@ -1272,6 +1272,23 @@ assertTest("NumFmt: Invalid number format digits/tokens throw ORA-01481",
   })
 );
 
+const toNumZeroPad = db.executeScript(`
+  SELECT
+    TO_NUMBER('5.68', '00.00') AS z1,
+    TO_NUMBER('5.68', '99.99') AS n1,
+    TO_NUMBER('5.5', '00.00') AS z2,
+    TO_NUMBER('5.5', '99.99') AS n2,
+    TO_NUMBER('5.68', '00.00') + 1 AS math1
+  FROM dual;
+`)[0].rows[0];
+assertTest("NumFmt: TO_NUMBER with '00.00' adds zeros ('05.68', '05.50') while '99.99' does not (5.68, 5.5) and arithmetic still works",
+  toNumZeroPad.Z1 === '05.68' &&
+  toNumZeroPad.N1 === 5.68 &&
+  toNumZeroPad.Z2 === '05.50' &&
+  toNumZeroPad.N2 === 5.5 &&
+  toNumZeroPad.MATH1 === 6.68
+);
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
