@@ -1288,30 +1288,196 @@ export class OracleDatabase {
   }
 
   formatDateWithOraclePattern(val, fmt) {
-    const d = this.parseOracleDate(val) || this.getStatementNow();
+    const d = (val instanceof Date) ? val : (this.parseOracleDate(val) || this.getStatementNow());
     const monthsShort = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
     const monthsFull = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
     const daysShort = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
     const daysFull = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
     const h12 = d.getHours() % 12 || 12;
-    const tokenMap = {
-      YYYY: String(d.getFullYear()),
-      YY: String(d.getFullYear()).slice(-2),
-      MONTH: monthsFull[d.getMonth()],
-      MON: monthsShort[d.getMonth()],
-      MM: String(d.getMonth() + 1).padStart(2, '0'),
-      DD: String(d.getDate()).padStart(2, '0'),
-      DAY: daysFull[d.getDay()],
-      DY: daysShort[d.getDay()],
-      HH24: String(d.getHours()).padStart(2, '0'),
-      HH12: String(h12).padStart(2, '0'),
-      HH: String(h12).padStart(2, '0'),
-      MI: String(d.getMinutes()).padStart(2, '0'),
-      SS: String(d.getSeconds()).padStart(2, '0'),
-      AM: d.getHours() >= 12 ? 'PM' : 'AM',
-      PM: d.getHours() >= 12 ? 'PM' : 'AM'
+
+    const applyCase = (word, origTok) => {
+      if (origTok === origTok.toUpperCase()) return word.toUpperCase();
+      if (origTok === origTok.toLowerCase()) return word.toLowerCase();
+      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
     };
-    return fmt.replace(/(YYYY|YY|MONTH|MON|MM|DD|DAY|DY|HH24|HH12|HH|MI|SS|AM|PM)/g, tok => tokenMap[tok] ?? tok);
+
+    return fmt.replace(/(FM)?(YYYY|RRRR|YY|RR|MONTH|MON|MM|DD|DAY|DY|HH24|HH12|HH|MI|SS|AM|PM)/gi, (_, _fm, rawTok) => {
+      const up = rawTok.toUpperCase();
+      switch (up) {
+        case 'YYYY':
+        case 'RRRR':
+          return String(d.getFullYear());
+        case 'YY':
+        case 'RR':
+          return String(d.getFullYear()).slice(-2);
+        case 'MONTH':
+          return applyCase(monthsFull[d.getMonth()], rawTok);
+        case 'MON':
+          return applyCase(monthsShort[d.getMonth()], rawTok);
+        case 'MM':
+          return String(d.getMonth() + 1).padStart(2, '0');
+        case 'DD':
+          return String(d.getDate()).padStart(2, '0');
+        case 'DAY':
+          return applyCase(daysFull[d.getDay()], rawTok);
+        case 'DY':
+          return applyCase(daysShort[d.getDay()], rawTok);
+        case 'HH24':
+          return String(d.getHours()).padStart(2, '0');
+        case 'HH12':
+        case 'HH':
+          return String(h12).padStart(2, '0');
+        case 'MI':
+          return String(d.getMinutes()).padStart(2, '0');
+        case 'SS':
+          return String(d.getSeconds()).padStart(2, '0');
+        case 'AM':
+        case 'PM': {
+          const ap = d.getHours() >= 12 ? 'PM' : 'AM';
+          return rawTok === rawTok.toLowerCase() ? ap.toLowerCase() : ap;
+        }
+        default:
+          return rawTok;
+      }
+    });
+  }
+
+  formatNumberWithOraclePattern(num, fmt) {
+    const cleanFmt = String(fmt).trim().toUpperCase().replace(/^FM/, '');
+    if (/^X+$/.test(cleanFmt)) {
+      const hex = Math.trunc(num).toString(16).toUpperCase();
+      return hex.length > cleanFmt.length ? '#'.repeat(cleanFmt.length) : hex;
+    }
+
+    if (/EEEE/.test(cleanFmt)) {
+      const dotIdx = cleanFmt.indexOf('.');
+      const eIdx = cleanFmt.indexOf('EEEE');
+      const fracDigits = (dotIdx !== -1 && dotIdx < eIdx) ? (cleanFmt.slice(dotIdx + 1, eIdx).match(/[90]/g) || []).length : 2;
+      return num.toExponential(fracDigits).toUpperCase();
+    }
+
+    const hasDollar = /\$/.test(cleanFmt);
+    const hasLocalCurrency = /[LC]/.test(cleanFmt);
+    const hasComma = /[,G]/.test(cleanFmt);
+    const hasDecimal = /[.D]/.test(cleanFmt);
+    const hasMI = /MI$/.test(cleanFmt);
+    const hasPR = /PR$/.test(cleanFmt);
+    const hasS = /^S|S$/.test(cleanFmt);
+
+    const fmtNoMarkers = cleanFmt.replace(/(MI|PR|S|\$|L|C|[,G])/g, '');
+    const [fmtInt = '', fmtFrac = ''] = fmtNoMarkers.split(/[.D]/);
+    const maxIntDigits = (fmtInt.match(/[90]/g) || []).length;
+    const maxFracDigits = (fmtFrac.match(/[90]/g) || []).length;
+
+    // Count required leading zeros (from first '0' in fmtInt to end of fmtInt)
+    const firstZeroIdx = fmtInt.indexOf('0');
+    const minIntDigits = firstZeroIdx === -1 ? (maxFracDigits > 0 && Math.abs(num) < 1 && num !== 0 ? 0 : 1) : (fmtInt.length - firstZeroIdx);
+
+    const absNum = Math.abs(num);
+    const fixedStr = hasDecimal ? absNum.toFixed(maxFracDigits) : String(Math.round(absNum));
+    const [rawIntPart = '0', rawFracPart = ''] = fixedStr.split('.');
+
+    let intPart = rawIntPart;
+    if (maxIntDigits > 0 && intPart.length > maxIntDigits) {
+      return '#'.repeat(cleanFmt.length);
+    }
+
+    if (minIntDigits > intPart.length) {
+      intPart = intPart.padStart(minIntDigits, '0');
+    } else if (minIntDigits === 0 && intPart === '0') {
+      intPart = '';
+    }
+
+    if (hasComma && intPart.length > 3) {
+      intPart = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    }
+
+    let formatted = hasDecimal ? `${intPart}.${rawFracPart}` : intPart;
+
+    let prefix = '';
+    let suffix = '';
+    if (hasDollar) prefix += '$';
+    else if (hasLocalCurrency) prefix += (this.db.nlsCurrency || '$');
+
+    if (hasPR && num < 0) {
+      return `<${prefix}${formatted}>`;
+    }
+    if (hasMI) {
+      suffix = num < 0 ? '-' : ' ';
+    } else if (hasS) {
+      if (/^S/.test(cleanFmt)) prefix = (num < 0 ? '-' : '+') + prefix;
+      else suffix = num < 0 ? '-' : '+';
+    } else if (num < 0) {
+      prefix = '-' + prefix;
+    }
+
+    return `${prefix}${formatted}${suffix}`;
+  }
+
+  convertDateToTimeZone(dateObj, tzInput) {
+    const tz = String(tzInput || '').trim();
+    if (!tz || /^LOCAL$/i.test(tz)) {
+      return new Date(dateObj.getTime());
+    }
+
+    const offsetMatch = tz.match(/^([+-])(\d{1,2}):?(\d{2})?$/);
+    const abbrevMap = {
+      UTC: 0,
+      GMT: 0,
+      Z: 0,
+      IST: 330,
+      EST: -300,
+      EDT: -240,
+      CST: -360,
+      CDT: -300,
+      MST: -420,
+      PST: -480,
+      PDT: -420,
+      CET: 60,
+      JST: 540
+    };
+
+    let targetOffsetMin = null;
+    if (offsetMatch) {
+      const sign = offsetMatch[1] === '-' ? -1 : 1;
+      const hrs = parseInt(offsetMatch[2], 10);
+      const mins = offsetMatch[3] ? parseInt(offsetMatch[3], 10) : 0;
+      targetOffsetMin = sign * (hrs * 60 + mins);
+    } else if (abbrevMap[tz.toUpperCase()] !== undefined) {
+      targetOffsetMin = abbrevMap[tz.toUpperCase()];
+    }
+
+    if (targetOffsetMin !== null) {
+      const utcShifted = new Date(dateObj.getTime() + targetOffsetMin * 60000);
+      return new Date(
+        utcShifted.getUTCFullYear(),
+        utcShifted.getUTCMonth(),
+        utcShifted.getUTCDate(),
+        utcShifted.getUTCHours(),
+        utcShifted.getUTCMinutes(),
+        utcShifted.getUTCSeconds(),
+        utcShifted.getUTCMilliseconds()
+      );
+    }
+
+    // Try IANA timezone name (e.g. 'Asia/Kolkata', 'America/New_York')
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+      }).formatToParts(dateObj);
+      const getPart = (type) => parseInt(parts.find(p => p.type === type)?.value || '0', 10);
+      const h = getPart('hour') % 24;
+      return new Date(getPart('year'), getPart('month') - 1, getPart('day'), h, getPart('minute'), getPart('second'));
+    } catch (_) {
+      throw new OracleError('ORA-01882', 'timezone region not found');
+    }
   }
 
   /**
@@ -2045,6 +2211,22 @@ export class OracleDatabase {
     const setSchemaMatch = clean.match(/^ALTER\s+SESSION\s+SET\s+CURRENT_SCHEMA\s*=\s*([a-zA-Z0-9_$#]+)/i);
     if (setSchemaMatch) {
       this.db.currentSchema = setSchemaMatch[1].toUpperCase();
+      this.notifyChange();
+      return { type: 'DDL', command: sql, message: 'Session altered.' };
+    }
+
+    // 2b. ALTER SESSION SET NLS_CURRENCY = '<symbol>' | NLS_DATE_FORMAT | TIME_ZONE
+    const alterSessionNlsMatch = clean.match(/^ALTER\s+SESSION\s+SET\s+([a-zA-Z0-9_$#]+)\s*=\s*(?:'([^']*)'|"([^"]*)"|([^\s;]+))/i);
+    if (alterSessionNlsMatch) {
+      const param = alterSessionNlsMatch[1].toUpperCase();
+      const val = alterSessionNlsMatch[2] ?? alterSessionNlsMatch[3] ?? alterSessionNlsMatch[4];
+      if (param === 'NLS_CURRENCY') {
+        this.db.nlsCurrency = val;
+      } else if (param === 'NLS_DATE_FORMAT') {
+        this.db.nlsDateFormat = val;
+      } else if (param === 'TIME_ZONE') {
+        this.db.sessionTimeZone = val;
+      }
       this.notifyChange();
       return { type: 'DDL', command: sql, message: 'Session altered.' };
     }
@@ -3207,25 +3389,69 @@ export class OracleDatabase {
       };
     }
 
-    const selectRegex = /^\s*SELECT\s+(DISTINCT\s+|DESTINCT\s+)?([\s\S]+?)\s+FROM\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+GROUP\s+BY\s+([\s\S]+?))?(?:\s+HAVING\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+FETCH\s+FIRST\s+(\d+)\s+ROWS\s+ONLY)?$/i;
-    let match = cleanSql.match(selectRegex);
-
-    if (!match) {
-      const simpleNoFrom = cleanSql.match(/^\s*SELECT\s+([\s\S]+)$/i);
-      if (simpleNoFrom && !/\bFROM\b/i.test(simpleNoFrom[1])) {
-        throw new OracleError('ORA-00923', 'FROM keyword not found where expected');
-      }
+    const headMatch = cleanSql.match(/^\s*SELECT\s+(DISTINCT\s+|DESTINCT\s+)?([\s\S]+)$/i);
+    if (!headMatch) {
       throw new OracleError('ORA-00936', 'missing expression');
     }
 
-    const isDistinct = !!match[1];
-    const colsPart = match[2].trim();
-    const fromPart = match[3].trim();
-    let wherePart = match[4] ? match[4].trim() : null;
-    let groupByPart = match[5] ? match[5].trim() : null;
-    let havingPart = match[6] ? match[6].trim() : null;
-    const orderByPart = match[7] ? match[7].trim() : null;
-    const fetchFirst = match[8] ? parseInt(match[8], 10) : null;
+    const isDistinct = !!headMatch[1];
+    let afterSelect = headMatch[2].trim();
+
+    let fetchFirst = null;
+    const fetchMatch = afterSelect.match(/\s+FETCH\s+FIRST\s+(\d+)\s+ROWS\s+ONLY\s*$/i);
+    if (fetchMatch) {
+      fetchFirst = parseInt(fetchMatch[1], 10);
+      afterSelect = afterSelect.slice(0, fetchMatch.index).trim();
+    }
+
+    const fromIdx = this.findTopLevelKeywordIndex(afterSelect, /^FROM\b/i);
+    let colsPart = '';
+    let fromPart = null;
+    let isFromLess = false;
+    let wherePart = null;
+    let groupByPart = null;
+    let havingPart = null;
+    let orderByPart = null;
+
+    if (fromIdx === -1) {
+      // Oracle 23ai / SQL Developer FROM-less SELECT (defaults implicitly to DUAL, no table columns exposed)
+      isFromLess = true;
+      const clauseRegex = /^(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b/i;
+      const firstClauseIdx = this.findTopLevelKeywordIndex(afterSelect, clauseRegex);
+      colsPart = (firstClauseIdx === -1 ? afterSelect : afterSelect.slice(0, firstClauseIdx)).trim();
+
+      if (firstClauseIdx !== -1) {
+        const tail = afterSelect.slice(firstClauseIdx).trim();
+        const tailMatch = tail.match(/^(?:WHERE\s+([\s\S]+?))?(?:\s*GROUP\s+BY\s+([\s\S]+?))?(?:\s*HAVING\s+([\s\S]+?))?(?:\s*ORDER\s+BY\s+([\s\S]+?))?$/i);
+        if (tailMatch) {
+          wherePart = tailMatch[1] ? tailMatch[1].trim() : null;
+          groupByPart = tailMatch[2] ? tailMatch[2].trim() : null;
+          havingPart = tailMatch[3] ? tailMatch[3].trim() : null;
+          orderByPart = tailMatch[4] ? tailMatch[4].trim() : null;
+        }
+      }
+
+      if (!colsPart) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+    } else {
+      colsPart = afterSelect.slice(0, fromIdx).trim();
+      const afterFrom = afterSelect.slice(fromIdx + 4).trim();
+      if (!colsPart || !afterFrom) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+
+      const restMatch = afterFrom.match(/^([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+GROUP\s+BY\s+([\s\S]+?))?(?:\s+HAVING\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?$/i);
+      if (!restMatch) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+
+      fromPart = restMatch[1].trim();
+      wherePart = restMatch[2] ? restMatch[2].trim() : null;
+      groupByPart = restMatch[3] ? restMatch[3].trim() : null;
+      havingPart = restMatch[4] ? restMatch[4].trim() : null;
+      orderByPart = restMatch[5] ? restMatch[5].trim() : null;
+    }
 
     // Check for HAVING preceding GROUP BY (valid in Oracle SQL): e.g. HAVING COUNT(*) > 1 GROUP BY subject
     if (!groupByPart && havingPart && /\bGROUP\s+BY\b/i.test(havingPart)) {
@@ -3251,7 +3477,7 @@ export class OracleDatabase {
       throw new OracleError('ORA-00933', 'SQL command not properly ended');
     }
 
-    if (fromPart.startsWith(',') || fromPart.endsWith(',')) {
+    if (fromPart && (fromPart.startsWith(',') || fromPart.endsWith(','))) {
       throw new OracleError('ORA-00903', 'invalid table name');
     }
     if (wherePart && (wherePart.startsWith(',') || wherePart.endsWith(','))) {
@@ -3275,14 +3501,18 @@ export class OracleDatabase {
       }
     }
 
-    let dataset = this.resolveFromClause(fromPart);
+    const selectExpressions = this.parseSelectColumns(colsPart);
+    if (isFromLess && selectExpressions.some(e => e.isWildcard)) {
+      throw new OracleError('ORA-00923', 'FROM keyword not found where expected');
+    }
+
+    let dataset = isFromLess ? [{ __FROM_LESS__: true }] : this.resolveFromClause(fromPart);
 
     if (wherePart) {
       const resolvedWhere = this.resolveWhereSubqueries(wherePart);
       dataset = dataset.filter(row => this.evaluateWhereCondition(row, resolvedWhere));
     }
 
-    const selectExpressions = this.parseSelectColumns(colsPart);
     const hasAggregates = selectExpressions.some(e => e.isAggregate);
 
     if (groupByPart || hasAggregates || havingPart) {
@@ -3665,6 +3895,13 @@ export class OracleDatabase {
       }
 
       // Word: identifier, number, keyword, or function name
+      if (/^AT\s+(?:TIME\s+ZONE|LOCAL)\b/i.test(str.slice(i))) {
+        const atMatch = str.slice(i).match(/^AT\s+(?:TIME\s+ZONE|LOCAL)\b/i);
+        i += atMatch[0].length;
+        tokens.push('OP');
+        continue;
+      }
+
       const wordMatch = str.slice(i).match(/^[a-zA-Z0-9_$#.]+/);
       if (wordMatch) {
         const word = wordMatch[0];
@@ -3686,9 +3923,14 @@ export class OracleDatabase {
           }
           const funcArgs = str.slice(funcStart, j - 1).trim();
           if (funcArgs) {
-            const parts = this.splitCommaExpressions(funcArgs);
-            for (const p of parts) {
-              if (this.hasInvalidAdjacentTerms(p.trim())) return true;
+            if (word.toUpperCase() === 'EXTRACT' && /\bFROM\b/i.test(funcArgs)) {
+              const afterFrom = funcArgs.replace(/^[a-zA-Z_]+\s+FROM\s+/i, '').trim();
+              if (afterFrom && this.hasInvalidAdjacentTerms(afterFrom)) return true;
+            } else {
+              const parts = this.splitCommaExpressions(funcArgs);
+              for (const p of parts) {
+                if (this.hasInvalidAdjacentTerms(p.trim())) return true;
+              }
             }
           }
           i = j;
@@ -4060,7 +4302,7 @@ export class OracleDatabase {
     for (const word of wordMatches) {
       const up = word.toUpperCase();
       if (/^(AND|OR|NOT|IS|NULL|LIKE|IN|BETWEEN|ESCAPE|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END)$/i.test(up)) continue;
-      if (/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|NVL|DECODE|TO_CHAR|TO_DATE|NEXT_DAY|ADD_MONTHS|LAST_DAY|MONTHS_BETWEEN|EXTRACT|SYSDATE|CURRENT_DATE)$/i.test(up)) continue;
+      if (/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|NVL|DECODE|TO_CHAR|TO_DATE|TO_NUMBER|NEXT_DAY|ADD_MONTHS|LAST_DAY|MONTHS_BETWEEN|EXTRACT|SYSDATE|CURRENT_DATE)$/i.test(up)) continue;
 
       if (upperGroupCols.has(up) || upperProjectedKeys.has(up)) {
         continue;
@@ -4241,6 +4483,129 @@ export class OracleDatabase {
     const resultDate = new Date(dateObj.getTime());
     resultDate.setDate(resultDate.getDate() + diff);
     return resultDate;
+  }
+
+  parseOracleNumber(val, fmt = null) {
+    if (val === null || val === undefined) return null;
+    if (typeof val === 'number') {
+      if (isNaN(val)) throw new OracleError('ORA-01722', 'invalid number');
+      return this.cleanNumber(val);
+    }
+
+    let str = String(val).trim();
+    if (str === '') return null;
+
+    if (fmt === null || fmt === undefined || String(fmt).trim() === '') {
+      if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(str)) {
+        throw new OracleError('ORA-01722', 'invalid number');
+      }
+      const num = Number(str);
+      if (isNaN(num)) throw new OracleError('ORA-01722', 'invalid number');
+      return this.cleanNumber(num);
+    }
+
+    let cleanFmt = String(fmt).trim().toUpperCase().replace(/^FM/, '');
+
+    // Hexadecimal format mask e.g. 'XX', 'XXXX', 'FMXX'
+    if (/^X+$/.test(cleanFmt)) {
+      if (!/^[0-9A-F]+$/i.test(str) || str.length > cleanFmt.length) {
+        throw new OracleError('ORA-01722', 'invalid number');
+      }
+      return parseInt(str, 16);
+    }
+
+    // Scientific notation mask e.g. '9.99EEEE'
+    if (/EEEE/.test(cleanFmt)) {
+      const stripped = str.replace(/,/g, '');
+      if (!/^[+-]?(\d+(\.\d*)?|\.\d+)[eE][+-]?\d+$/.test(stripped)) {
+        throw new OracleError('ORA-01722', 'invalid number');
+      }
+      const num = Number(stripped);
+      if (isNaN(num)) throw new OracleError('ORA-01722', 'invalid number');
+      return this.cleanNumber(num);
+    }
+
+    const allowsDollar = /\$/.test(cleanFmt);
+    const allowsLocalCurrency = /[LC]/.test(cleanFmt);
+    const allowsComma = /[,G]/.test(cleanFmt);
+    const allowsDecimal = /[.D]/.test(cleanFmt);
+    const hasMI = /MI$/.test(cleanFmt);
+    const hasPR = /PR$/.test(cleanFmt);
+    const hasS = /^S|S$/.test(cleanFmt);
+
+    let sign = 1;
+    let work = str;
+
+    // Handle PR (<123>)
+    if (hasPR && /^<[\s\S]+>$/.test(work)) {
+      sign = -1;
+      work = work.slice(1, -1).trim();
+    } else if (hasMI && /[+-]$/.test(work)) {
+      if (work.endsWith('-')) sign = -1;
+      work = work.slice(0, -1).trim();
+    } else if (/^[+-]/.test(work)) {
+      if (work.startsWith('-')) sign = -1;
+      work = work.slice(1).trim();
+    } else if (hasS && /[+-]$/.test(work)) {
+      if (work.endsWith('-')) sign = -1;
+      work = work.slice(0, -1).trim();
+    }
+
+    // Strip currency symbols if format allows them
+    if (allowsDollar) {
+      work = work.replace(/\$/g, '').trim();
+    } else if (/\$/.test(work)) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+
+    if (allowsLocalCurrency) {
+      const sessionCur = this.db.nlsCurrency || '$';
+      const escapedCur = sessionCur.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      work = work.replace(new RegExp(escapedCur, 'g'), '');
+      work = work.replace(/^[A-Z₹€£¥$]+|[A-Z₹€£¥$]+$/gi, '').trim();
+    }
+
+    // Validate and remove group separators (, or G)
+    if (allowsComma) {
+      if (/,,|^,|,$|,\./.test(work)) {
+        throw new OracleError('ORA-01722', 'invalid number');
+      }
+      work = work.replace(/,/g, '');
+    } else if (/,/.test(work)) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+
+    // Re-handle sign if currency came before sign e.g. '$-100'
+    if (/^[+-]/.test(work)) {
+      if (work.startsWith('-')) sign = -1;
+      work = work.slice(1).trim();
+    }
+
+    if (!/^(\d+(\.\d*)?|\.\d+)$/.test(work)) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+
+    const [intPart = '', fracPart = ''] = work.split('.');
+    if (fracPart.length > 0 && !allowsDecimal) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+
+    // Check digit capacities from format mask
+    const fmtNoMarkers = cleanFmt.replace(/(MI|PR|S|\$|L|C|[,G])/g, '');
+    const [fmtInt = '', fmtFrac = ''] = fmtNoMarkers.split(/[.D]/);
+    const maxIntDigits = (fmtInt.match(/[90]/g) || []).length;
+    const maxFracDigits = (fmtFrac.match(/[90]/g) || []).length;
+
+    if (maxIntDigits > 0 && intPart.length > maxIntDigits) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+    if (allowsDecimal && fracPart.length > maxFracDigits) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
+
+    const num = sign * Number(work);
+    if (isNaN(num)) throw new OracleError('ORA-01722', 'invalid number');
+    return this.cleanNumber(num);
   }
 
   toOracleNumber(val) {
@@ -4430,6 +4795,32 @@ export class OracleDatabase {
       return meta(joined);
     }
 
+    // 1b. Datetime timezone conversion: <expr> AT TIME ZONE <tz> | <expr> AT LOCAL
+    const atIdx = this.findTopLevelKeywordIndex(trimmed, /^AT\s+(?:TIME\s+ZONE|LOCAL)\b/i);
+    if (atIdx > 0) {
+      const lhsExpr = trimmed.slice(0, atIdx).trim();
+      const rhsClause = trimmed.slice(atIdx).trim();
+      const lhsMeta = this.evaluateExpressionWithMeta(lhsExpr, row);
+      if (lhsMeta.value === null || lhsMeta.value === undefined) return meta(null);
+      const baseDate = (lhsMeta.isDate && lhsMeta.dateObj)
+        ? lhsMeta.dateObj
+        : (this.parseOracleDate(lhsMeta.value) || this.getStatementNow());
+
+      if (/^AT\s+LOCAL$/i.test(rhsClause)) {
+        const localD = new Date(baseDate.getTime());
+        return meta(this.formatCurrentTimestamp(true, localD), true, localD, true);
+      }
+
+      const tzMatch = rhsClause.match(/^AT\s+TIME\s+ZONE\s+([\s\S]+)$/i);
+      if (tzMatch) {
+        const tzVal = this.evaluateExpression(tzMatch[1].trim(), row);
+        if (tzVal === null || tzVal === undefined) return meta(null);
+        const shiftedD = this.convertDateToTimeZone(baseDate, String(tzVal));
+        const formatted = `${this.formatCurrentDate(shiftedD)} ${this.formatCurrentTime(shiftedD)} ${String(tzVal).trim()}`;
+        return meta(formatted, true, shiftedD, true);
+      }
+    }
+
     // 2. Top-level binary addition / subtraction (supports both numeric and date arithmetic)
     const addSubSplit = this.splitTopLevelBinaryOp(trimmed, ['+', '-']);
     if (addSubSplit && addSubSplit.left && addSubSplit.right) {
@@ -4445,7 +4836,15 @@ export class OracleDatabase {
         if (op === '+') {
           throw new OracleError('ORA-00975', 'date + date not allowed');
         }
-        const diffDays = (L.dateObj.getTime() - R.dateObj.getTime()) / (24 * 60 * 60 * 1000);
+        const utcL = Date.UTC(
+          L.dateObj.getFullYear(), L.dateObj.getMonth(), L.dateObj.getDate(),
+          L.dateObj.getHours(), L.dateObj.getMinutes(), L.dateObj.getSeconds(), L.dateObj.getMilliseconds()
+        );
+        const utcR = Date.UTC(
+          R.dateObj.getFullYear(), R.dateObj.getMonth(), R.dateObj.getDate(),
+          R.dateObj.getHours(), R.dateObj.getMinutes(), R.dateObj.getSeconds(), R.dateObj.getMilliseconds()
+        );
+        const diffDays = (utcL - utcR) / (24 * 60 * 60 * 1000);
         return meta(this.cleanNumber(diffDays));
       }
 
@@ -4705,9 +5104,16 @@ export class OracleDatabase {
         const arg0Meta = this.evaluateExpressionWithMeta(args[0], row);
         if (arg0Meta.value === null || arg0Meta.value === undefined) return meta(null);
         if (args.length === 1) return meta(String(arg0Meta.value));
-        const fmt = String(this.evaluateExpression(args[1], row) || '').toUpperCase();
+        const rawFmt = String(this.evaluateExpression(args[1], row) || '');
+        const isNumericInput = !arg0Meta.isDate && (
+          typeof arg0Meta.value === 'number' ||
+          (/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(String(arg0Meta.value).trim()) && /[$LC90G.,X]|EEEE/i.test(rawFmt))
+        );
+        if (isNumericInput) {
+          return meta(this.formatNumberWithOraclePattern(Number(arg0Meta.value), rawFmt));
+        }
         const dateInput = (arg0Meta.isDate && arg0Meta.dateObj) ? arg0Meta.dateObj : arg0Meta.value;
-        return meta(this.formatDateWithOraclePattern(dateInput, fmt));
+        return meta(this.formatDateWithOraclePattern(dateInput, rawFmt));
       }
 
       if (fn === 'TO_DATE') {
@@ -4722,6 +5128,22 @@ export class OracleDatabase {
         const hasTime = this.hasTimeComponent(rawStr) || (fmt && /HH/i.test(fmt));
         const formatted = hasTime ? this.formatCurrentDateTime(d) : this.formatCurrentDate(d);
         return meta(formatted, true, d, Boolean(hasTime));
+      }
+
+      if (fn === 'TO_NUMBER') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length < 1 || args.length > 3) {
+          throw new OracleError('ORA-00909', 'invalid number of arguments');
+        }
+        const rawVal = this.evaluateExpression(args[0], row);
+        if (rawVal === null || rawVal === undefined) return meta(null);
+        let fmt = null;
+        if (args.length > 1) {
+          const fmtVal = this.evaluateExpression(args[1], row);
+          if (fmtVal === null || fmtVal === undefined) return meta(null);
+          fmt = String(fmtVal);
+        }
+        return meta(this.parseOracleNumber(rawVal, fmt));
       }
 
       if (fn === 'SYS_CONTEXT') {

@@ -1127,6 +1127,125 @@ assertTest("DELETE without FROM removes remaining 2 rows", delAll[0].type === 'D
 
 db.executeScript("DROP TABLE CUSTOMERS; DROP TABLE CUSTOMERS_ARCHIVE; DROP TABLE CUSTOMERS_VIP;");
 
+// 24. TO_NUMBER conversion function and format masks
+const toNumBasic = db.executeScript(`
+  SELECT
+    TO_NUMBER('10,500', '99,999') + 50 AS res_user,
+    TO_NUMBER('42') AS res_plain,
+    TO_NUMBER('  -3.14  ') AS res_neg,
+    TO_NUMBER('$1,234.50', '$99,999.99') AS res_curr,
+    TO_NUMBER('123-', '9999MI') AS res_mi,
+    TO_NUMBER('<456.75>', '999.99PR') AS res_pr,
+    TO_NUMBER('FF', 'XX') AS res_hex,
+    TO_NUMBER('10.5', '99D99') AS res_d,
+    TO_NUMBER(NULL) AS res_null
+  FROM dual;
+`);
+const tn = toNumBasic[0].rows[0];
+assertTest("SELECT TO_NUMBER('10,500', '99,999') + 50 FROM dual evaluates to 10550", tn.RES_USER === 10550);
+assertTest("TO_NUMBER('42') and TO_NUMBER('  -3.14  ') parse numbers", tn.RES_PLAIN === 42 && tn.RES_NEG === -3.14);
+assertTest("TO_NUMBER('$1,234.50', '$99,999.99') parses currency & comma to 1234.5", tn.RES_CURR === 1234.5);
+assertTest("TO_NUMBER with MI and PR trailing/bracket negatives (-123, -456.75)", tn.RES_MI === -123 && tn.RES_PR === -456.75);
+assertTest("TO_NUMBER('FF', 'XX') parses hex to 255", tn.RES_HEX === 255);
+assertTest("TO_NUMBER('10.5', '99D99') parses D decimal mask to 10.5", tn.RES_D === 10.5);
+assertTest("TO_NUMBER(NULL) returns NULL", tn.RES_NULL === null);
+
+const toNumBad = db.executeScript("SELECT TO_NUMBER('abc') FROM dual;");
+assertTest("TO_NUMBER('abc') throws ORA-01722", toNumBad[0].type === 'ERROR' && toNumBad[0].error.code === 'ORA-01722');
+
+const toNumCommaErr = db.executeScript("SELECT TO_NUMBER('10,500', '99999') FROM dual;");
+assertTest("TO_NUMBER('10,500', '99999') throws ORA-01722 when mask omits comma", toNumCommaErr[0].type === 'ERROR' && toNumCommaErr[0].error.code === 'ORA-01722');
+
+const toNumOverflow = db.executeScript("SELECT TO_NUMBER('100000', '99,999') FROM dual;");
+assertTest("TO_NUMBER('100000', '99,999') throws ORA-01722 when value exceeds mask digits", toNumOverflow[0].type === 'ERROR' && toNumOverflow[0].error.code === 'ORA-01722');
+
+// 25. FROM-less SELECT (Oracle 23ai / SQL Developer implicit DUAL)
+const flSysdate = db.executeScript("SELECT sysdate;");
+assertTest("SELECT sysdate; without FROM defaults to DUAL", flSysdate[0].type === 'SELECT' && /^\d{2}-[A-Z]{3}-\d{2}$/.test(flSysdate[0].rows[0].SYSDATE));
+
+const flMixed = db.executeScript(`
+  SELECT
+    USER AS usr,
+    CURRENT_DATE AS dt,
+    10 + 25 AS total,
+    'Hello FROM SQL' AS msg,
+    TO_NUMBER('10,500', '99,999') + 50 AS num_calc,
+    EXTRACT(YEAR FROM SYSDATE) AS yr,
+    UPPER('oracle') AS up_str,
+    TRUE AS bool_val,
+    NULL AS null_val;
+`);
+const fl = flMixed[0].rows[0];
+assertTest("FROM-less SELECT handles functions, global variables, literals, EXTRACT, and math",
+  fl.USR === 'STUDENT' &&
+  /^\d{2}-[A-Z]{3}-\d{2}$/.test(fl.DT) &&
+  fl.TOTAL === 35 &&
+  fl.MSG === 'Hello FROM SQL' &&
+  fl.NUM_CALC === 10550 &&
+  typeof fl.YR === 'number' &&
+  fl.UP_STR === 'ORACLE' &&
+  fl.BOOL_VAL === 1 &&
+  fl.NULL_VAL === null
+);
+
+const flColErr = db.executeScript("SELECT name;");
+assertTest("FROM-less SELECT with column identifier throws ORA-00904", flColErr[0].type === 'ERROR' && flColErr[0].error.code === 'ORA-00904');
+
+const flDummyErr = db.executeScript("SELECT dummy;");
+assertTest("FROM-less SELECT with DUAL.DUMMY without FROM throws ORA-00904", flDummyErr[0].type === 'ERROR' && flDummyErr[0].error.code === 'ORA-00904');
+
+const flStarErr = db.executeScript("SELECT *;");
+assertTest("FROM-less SELECT * throws ORA-00923", flStarErr[0].type === 'ERROR' && flStarErr[0].error.code === 'ORA-00923');
+
+// 26. Full Conversions Test Suite (Number, String, Date, ALTER SESSION NLS_CURRENCY, AT TIME ZONE)
+const convRes = db.executeScript(`
+  SELECT '450' + 50 AS n1;
+  SELECT '450.67' + 50 AS n2;
+  SELECT TO_NUMBER('10,500', '99,999') + 50 AS n3;
+  SELECT TO_NUMBER('$405', '$999') + 50 AS n4;
+  ALTER SESSION SET NLS_CURRENCY = '₹';
+  SELECT TO_NUMBER('₹405', 'L999') + 50 AS n5;
+  SELECT TO_CHAR(1250, '$9,999') AS Price;
+  SELECT TO_CHAR(5.5, '99.99') AS Price2;
+  SELECT TO_CHAR(45.5, '99.99') AS Price3;
+  SELECT TO_CHAR(45.5849, '99.99') AS Price4;
+  SELECT TO_CHAR(1250, 'L9,999') AS PriceCur;
+  SELECT SYSDATE;
+  SELECT TO_CHAR(TO_DATE('02-DEC-2026', 'DD-MON-YYYY'), 'DD-Mon-YYYY') AS d_mon;
+  SELECT TO_CHAR(SYSDATE, 'YYYY') AS d_yr;
+  SELECT TO_CHAR(TO_DATE('02-DEC-2026', 'DD-MON-YYYY'), 'Month') AS Month;
+  SELECT TO_CHAR(TO_DATE('02-DEC-2026', 'DD-MON-YYYY'), 'Day, DD Month YYYY') AS "Day_Date";
+  SELECT TO_CHAR(SYSDATE, 'Month') AS Month, TO_CHAR(SYSDATE, 'YYYY') AS Year;
+  SELECT TO_CHAR(SYSDATE, 'HH:MI:SS') AS t1;
+  SELECT TO_CHAR(SYSDATE, 'HH:MI:SS AM') AS t2;
+  SELECT SYSTIMESTAMP;
+  SELECT TO_CHAR(SYSTIMESTAMP AT TIME ZONE '+05:30', 'HH:MI:SS AM') AS Indian_Time;
+  SELECT TO_DATE('25-DEC-2026', 'DD-MON-YYYY') AS xmas1;
+  SELECT TO_DATE('October 28, 2026', 'Month DD, YYYY') AS oct_dt;
+  SELECT TO_DATE('2026-12-25 15:30:00', 'YYYY-MM-DD HH24:MI:SS') AS xmas_ts;
+  SELECT TO_DATE('2026-12-25 15:30:00', 'YYYY-MM-DD HH24:MI:SS') AS xmas_dual FROM dual;
+  SELECT TO_DATE('2026-12-25', 'YYYY-MM-DD') - TRUNC(TO_DATE('02-DEC-2026', 'DD-MON-YYYY')) AS days_remaining FROM dual;
+  SELECT TO_DATE('2026-12-25', 'YYYY-MM-DD') - TRUNC(SYSDATE) AS days_from_today FROM dual;
+`);
+
+assertTest("Conv: no statement threw an error", convRes.every(r => r.type !== 'ERROR'));
+assertTest("Conv: '450' + 50 = 500 and '450.67' + 50 = 500.67", convRes[0].rows[0].N1 === 500 && convRes[1].rows[0].N2 === 500.67);
+assertTest("Conv: TO_NUMBER('10,500', '99,999') + 50 = 10550 and $405 + 50 = 455", convRes[2].rows[0].N3 === 10550 && convRes[3].rows[0].N4 === 455);
+assertTest("Conv: ALTER SESSION SET NLS_CURRENCY = '₹' succeeds and TO_NUMBER('₹405', 'L999') + 50 = 455", convRes[4].type === 'DDL' && convRes[5].rows[0].N5 === 455);
+assertTest("Conv: TO_CHAR(1250, '$9,999') = '$1,250'", convRes[6].rows[0].PRICE === '$1,250');
+assertTest("Conv: TO_CHAR decimal masks (5.50, 45.50, 45.58)", convRes[7].rows[0].PRICE2 === '5.50' && convRes[8].rows[0].PRICE3 === '45.50' && convRes[9].rows[0].PRICE4 === '45.58');
+assertTest("Conv: TO_CHAR(1250, 'L9,999') uses NLS_CURRENCY '₹1,250'", convRes[10].rows[0].PRICECUR === '₹1,250');
+assertTest("Conv: TO_CHAR date casing ('02-Dec-2026', 'December', 'Wednesday, 02 December 2026')",
+  convRes[12].rows[0].D_MON === '02-Dec-2026' &&
+  convRes[14].rows[0].MONTH === 'December' &&
+  convRes[15].rows[0]['Day_Date'] === 'Wednesday, 02 December 2026'
+);
+assertTest("Conv: multi-line TO_CHAR Month & Year returns 2 columns", convRes[16].columns.length === 2);
+assertTest("Conv: TO_CHAR(SYSTIMESTAMP AT TIME ZONE '+05:30', 'HH:MI:SS AM') formats IST time", /^\d{2}:\d{2}:\d{2}\s+(AM|PM)$/.test(convRes[20].rows[0].INDIAN_TIME));
+assertTest("Conv: TO_DATE('October 28, 2026', 'Month DD, YYYY') returns '28-OCT-26'", convRes[22].rows[0].OCT_DT === '28-OCT-26');
+assertTest("Conv: TO_DATE('2026-12-25 15:30:00', 'YYYY-MM-DD HH24:MI:SS') works with & without FROM dual", convRes[23].rows[0].XMAS_TS === '25-DEC-26 15:30:00' && convRes[24].rows[0].XMAS_DUAL === '25-DEC-26 15:30:00');
+assertTest("Conv: Date subtraction gives exact integer days (23)", convRes[25].rows[0].DAYS_REMAINING === 23 && Number.isInteger(convRes[26].rows[0].DAYS_FROM_TODAY));
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
