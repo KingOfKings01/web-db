@@ -1246,6 +1246,32 @@ assertTest("Conv: TO_DATE('October 28, 2026', 'Month DD, YYYY') returns '28-OCT-
 assertTest("Conv: TO_DATE('2026-12-25 15:30:00', 'YYYY-MM-DD HH24:MI:SS') works with & without FROM dual", convRes[23].rows[0].XMAS_TS === '25-DEC-26 15:30:00' && convRes[24].rows[0].XMAS_DUAL === '25-DEC-26 15:30:00');
 assertTest("Conv: Date subtraction gives exact integer days (23)", convRes[25].rows[0].DAYS_REMAINING === 23 && Number.isInteger(convRes[26].rows[0].DAYS_FROM_TODAY));
 
+// 27. Strict Number Format Model Validation (only '0' and '9' digits allowed; otherwise ORA-01481)
+const fmtZeroNine = db.executeScript(`
+  SELECT TO_CHAR(5.5, '00.00') AS p_zero;
+  SELECT TO_CHAR(5.5, '99.99') AS p_nine;
+`);
+assertTest("NumFmt: TO_CHAR(5.5, '00.00') = '05.50' and TO_CHAR(5.5, '99.99') = '5.50'",
+  fmtZeroNine[0].rows[0].P_ZERO === '05.50' && fmtZeroNine[1].rows[0].P_NINE === '5.50'
+);
+
+const badNumFmts = [
+  "SELECT TO_CHAR(5.5, '55.55') AS Price;",
+  "SELECT TO_CHAR(5.5, '11.11') AS Price;",
+  "SELECT TO_CHAR(5.5, '01.00') AS Price;",
+  "SELECT TO_CHAR(5.5, '98.99') AS Price;",
+  "SELECT TO_CHAR(5.5, 'ABC') AS Price;",
+  "SELECT TO_CHAR(5.5, '99.99.99') AS Price;",
+  "SELECT TO_CHAR(5.5, '99.9,9') AS Price;",
+  "SELECT TO_NUMBER('55.55', '55.55');"
+];
+assertTest("NumFmt: Invalid number format digits/tokens throw ORA-01481",
+  badNumFmts.every(sql => {
+    const r = db.executeScript(sql)[0];
+    return r.type === 'ERROR' && r.error.code === 'ORA-01481';
+  })
+);
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

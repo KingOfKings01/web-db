@@ -1342,8 +1342,88 @@ export class OracleDatabase {
     });
   }
 
+  _validateStandardNumberMask(mask) {
+    let work = mask;
+    let signCount = 0;
+
+    if (/(MI|PR)$/.test(work)) {
+      work = work.slice(0, -2);
+      signCount++;
+    }
+    if (work.startsWith('S')) {
+      work = work.slice(1);
+      signCount++;
+    }
+    if (work.endsWith('S')) {
+      work = work.slice(0, -1);
+      signCount++;
+    }
+    if (signCount > 1 || /S|MI|PR/.test(work)) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+
+    let currencyCount = 0;
+    if (/^[$LC]/.test(work)) {
+      work = work.slice(1);
+      currencyCount++;
+    }
+    if (/[LC]$/.test(work)) {
+      work = work.slice(0, -1);
+      currencyCount++;
+    }
+    if (currencyCount > 1 || /[$LC]/.test(work)) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+
+    if (!work || !/^[09.,GD]+$/.test(work) || !/[09]/.test(work)) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+
+    const decMatches = work.match(/[.D]/g) || [];
+    if (decMatches.length > 1) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+
+    const [intMask = '', fracMask = ''] = work.split(/[.D]/);
+    if (/[,G]/.test(fracMask)) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+    if (/^[,G]|[,G]$|[,G]{2}/.test(intMask)) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+  }
+
+  validateOracleNumberFormat(fmt) {
+    let cleanFmt = String(fmt ?? '').trim().toUpperCase();
+    if (!cleanFmt) {
+      throw new OracleError('ORA-01481', 'invalid number format model');
+    }
+    if (cleanFmt.startsWith('FM')) {
+      cleanFmt = cleanFmt.slice(2);
+      if (!cleanFmt) {
+        throw new OracleError('ORA-01481', 'invalid number format model');
+      }
+    }
+
+    if (/^X+$/.test(cleanFmt)) {
+      return cleanFmt;
+    }
+
+    if (cleanFmt.includes('EEEE')) {
+      const eMatch = cleanFmt.match(/^(.+)EEEE$/);
+      if (!eMatch || eMatch[1].includes('EEEE')) {
+        throw new OracleError('ORA-01481', 'invalid number format model');
+      }
+      this._validateStandardNumberMask(eMatch[1]);
+      return cleanFmt;
+    }
+
+    this._validateStandardNumberMask(cleanFmt);
+    return cleanFmt;
+  }
+
   formatNumberWithOraclePattern(num, fmt) {
-    const cleanFmt = String(fmt).trim().toUpperCase().replace(/^FM/, '');
+    const cleanFmt = this.validateOracleNumberFormat(fmt);
     if (/^X+$/.test(cleanFmt)) {
       const hex = Math.trunc(num).toString(16).toUpperCase();
       return hex.length > cleanFmt.length ? '#'.repeat(cleanFmt.length) : hex;
@@ -4487,6 +4567,10 @@ export class OracleDatabase {
 
   parseOracleNumber(val, fmt = null) {
     if (val === null || val === undefined) return null;
+
+    const hasFmt = fmt !== null && fmt !== undefined;
+    const cleanFmt = hasFmt ? this.validateOracleNumberFormat(fmt) : null;
+
     if (typeof val === 'number') {
       if (isNaN(val)) throw new OracleError('ORA-01722', 'invalid number');
       return this.cleanNumber(val);
@@ -4495,7 +4579,7 @@ export class OracleDatabase {
     let str = String(val).trim();
     if (str === '') return null;
 
-    if (fmt === null || fmt === undefined || String(fmt).trim() === '') {
+    if (!hasFmt) {
       if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(str)) {
         throw new OracleError('ORA-01722', 'invalid number');
       }
@@ -4503,8 +4587,6 @@ export class OracleDatabase {
       if (isNaN(num)) throw new OracleError('ORA-01722', 'invalid number');
       return this.cleanNumber(num);
     }
-
-    let cleanFmt = String(fmt).trim().toUpperCase().replace(/^FM/, '');
 
     // Hexadecimal format mask e.g. 'XX', 'XXXX', 'FMXX'
     if (/^X+$/.test(cleanFmt)) {
@@ -5104,10 +5186,12 @@ export class OracleDatabase {
         const arg0Meta = this.evaluateExpressionWithMeta(args[0], row);
         if (arg0Meta.value === null || arg0Meta.value === undefined) return meta(null);
         if (args.length === 1) return meta(String(arg0Meta.value));
-        const rawFmt = String(this.evaluateExpression(args[1], row) || '');
+        const rawFmtVal = this.evaluateExpression(args[1], row);
+        if (rawFmtVal === null || rawFmtVal === undefined || rawFmtVal === '') return meta(null);
+        const rawFmt = String(rawFmtVal);
         const isNumericInput = !arg0Meta.isDate && (
           typeof arg0Meta.value === 'number' ||
-          (/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(String(arg0Meta.value).trim()) && /[$LC90G.,X]|EEEE/i.test(rawFmt))
+          /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(String(arg0Meta.value).trim())
         );
         if (isNumericInput) {
           return meta(this.formatNumberWithOraclePattern(Number(arg0Meta.value), rawFmt));
@@ -5140,7 +5224,7 @@ export class OracleDatabase {
         let fmt = null;
         if (args.length > 1) {
           const fmtVal = this.evaluateExpression(args[1], row);
-          if (fmtVal === null || fmtVal === undefined) return meta(null);
+          if (fmtVal === null || fmtVal === undefined || fmtVal === '') return meta(null);
           fmt = String(fmtVal);
         }
         return meta(this.parseOracleNumber(rawVal, fmt));
