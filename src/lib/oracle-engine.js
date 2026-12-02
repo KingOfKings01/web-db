@@ -4565,30 +4565,6 @@ export class OracleDatabase {
     return resultDate;
   }
 
-  _applyToNumberZeroMask(num, cleanFmt) {
-    if (num === null || num === undefined || !cleanFmt || /^X+$/.test(cleanFmt) || /EEEE/.test(cleanFmt)) {
-      return num;
-    }
-    const fmtNoMarkers = cleanFmt.replace(/(MI|PR|S|\$|L|C|[,G])/g, '');
-    const [fmtInt = '', fmtFrac = ''] = fmtNoMarkers.split(/[.D]/);
-    const firstZeroIdx = fmtInt.indexOf('0');
-    const minIntDigits = firstZeroIdx === -1 ? 0 : (fmtInt.length - firstZeroIdx);
-    const lastZeroFracIdx = fmtFrac.lastIndexOf('0');
-    const minFracDigits = lastZeroFracIdx === -1 ? 0 : (lastZeroFracIdx + 1);
-
-    if (minIntDigits === 0 && minFracDigits === 0) {
-      return num;
-    }
-
-    const absNum = Math.abs(num);
-    const [rawInt = '0', rawFrac = ''] = String(absNum).split('.');
-    const paddedInt = minIntDigits > rawInt.length ? rawInt.padStart(minIntDigits, '0') : rawInt;
-    const paddedFrac = minFracDigits > rawFrac.length ? rawFrac.padEnd(minFracDigits, '0') : rawFrac;
-    const signPrefix = num < 0 ? '-' : '';
-    const formatted = paddedFrac.length > 0 ? `${signPrefix}${paddedInt}.${paddedFrac}` : `${signPrefix}${paddedInt}`;
-    return formatted !== String(num) ? formatted : num;
-  }
-
   parseOracleNumber(val, fmt = null) {
     if (val === null || val === undefined) return null;
 
@@ -4597,8 +4573,7 @@ export class OracleDatabase {
 
     if (typeof val === 'number') {
       if (isNaN(val)) throw new OracleError('ORA-01722', 'invalid number');
-      const cleaned = this.cleanNumber(val);
-      return hasFmt ? this._applyToNumberZeroMask(cleaned, cleanFmt) : cleaned;
+      if (!hasFmt) return this.cleanNumber(val);
     }
 
     let str = String(val).trim();
@@ -4702,7 +4677,12 @@ export class OracleDatabase {
     const [fmtInt = '', fmtFrac = ''] = fmtNoMarkers.split(/[.D]/);
     const maxIntDigits = (fmtInt.match(/[90]/g) || []).length;
     const maxFracDigits = (fmtFrac.match(/[90]/g) || []).length;
+    const firstZeroIdx = fmtInt.indexOf('0');
+    const minIntDigits = firstZeroIdx === -1 ? 0 : (fmtInt.length - firstZeroIdx);
 
+    if (minIntDigits > 0 && intPart.length < minIntDigits) {
+      throw new OracleError('ORA-01722', 'invalid number');
+    }
     if (maxIntDigits > 0 && intPart.length > maxIntDigits) {
       throw new OracleError('ORA-01722', 'invalid number');
     }
@@ -4712,7 +4692,7 @@ export class OracleDatabase {
 
     const num = sign * Number(work);
     if (isNaN(num)) throw new OracleError('ORA-01722', 'invalid number');
-    return this._applyToNumberZeroMask(this.cleanNumber(num), cleanFmt);
+    return this.cleanNumber(num);
   }
 
   toOracleNumber(val) {

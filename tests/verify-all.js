@@ -1272,21 +1272,38 @@ assertTest("NumFmt: Invalid number format digits/tokens throw ORA-01481",
   })
 );
 
-const toNumZeroPad = db.executeScript(`
-  SELECT
-    TO_NUMBER('5.68', '00.00') AS z1,
-    TO_NUMBER('5.68', '99.99') AS n1,
-    TO_NUMBER('5.5', '00.00') AS z2,
-    TO_NUMBER('5.5', '99.99') AS n2,
-    TO_NUMBER('5.68', '00.00') + 1 AS math1
-  FROM dual;
-`)[0].rows[0];
-assertTest("NumFmt: TO_NUMBER with '00.00' adds zeros ('05.68', '05.50') while '99.99' does not (5.68, 5.5) and arithmetic still works",
-  toNumZeroPad.Z1 === '05.68' &&
-  toNumZeroPad.N1 === 5.68 &&
-  toNumZeroPad.Z2 === '05.50' &&
-  toNumZeroPad.N2 === 5.5 &&
-  toNumZeroPad.MATH1 === 6.68
+const sqlDevNumberCases = db.executeScript(`
+  SELECT TO_NUMBER('5.5', '9.99') AS a1;
+  SELECT TO_NUMBER('5.5', '99.9') AS a2;
+  SELECT TO_NUMBER('5.5', '99.99') AS a3;
+  SELECT TO_NUMBER('5.5', '0.00') AS a4;
+  SELECT TO_NUMBER('05.5', '00.00') AS a5;
+  SELECT TO_CHAR('5.5', '9.99') AS c1;
+  SELECT TO_CHAR('5.5', '99.9') AS c2;
+  SELECT TO_CHAR('5.5', '99.99') AS c3;
+  SELECT TO_CHAR('5.5', '0.00') AS c4;
+  SELECT TO_CHAR('5.5', '00.0') AS c5;
+  SELECT TO_CHAR('5.5', '00.00') AS c6;
+`);
+assertTest("NumFmt: TO_NUMBER & TO_CHAR match Oracle SQL Developer valid outputs",
+  sqlDevNumberCases[0].rows[0].A1 === 5.5 &&
+  sqlDevNumberCases[1].rows[0].A2 === 5.5 &&
+  sqlDevNumberCases[2].rows[0].A3 === 5.5 &&
+  sqlDevNumberCases[3].rows[0].A4 === 5.5 &&
+  sqlDevNumberCases[4].rows[0].A5 === 5.5 &&
+  sqlDevNumberCases[5].rows[0].C1 === '5.50' &&
+  sqlDevNumberCases[6].rows[0].C2 === '5.5' &&
+  sqlDevNumberCases[7].rows[0].C3 === '5.50' &&
+  sqlDevNumberCases[8].rows[0].C4 === '5.50' &&
+  sqlDevNumberCases[9].rows[0].C5 === '05.5' &&
+  sqlDevNumberCases[10].rows[0].C6 === '05.50'
+);
+
+const toNumMinZeroErr1 = db.executeScript("SELECT TO_NUMBER('5.5', '00.0');")[0];
+const toNumMinZeroErr2 = db.executeScript("SELECT TO_NUMBER('5.5', '00.00');")[0];
+assertTest("NumFmt: TO_NUMBER('5.5', '00.0') and TO_NUMBER('5.5', '00.00') throw ORA-01722",
+  toNumMinZeroErr1.type === 'ERROR' && toNumMinZeroErr1.error.code === 'ORA-01722' &&
+  toNumMinZeroErr2.type === 'ERROR' && toNumMinZeroErr2.error.code === 'ORA-01722'
 );
 
 
