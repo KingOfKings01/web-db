@@ -4115,7 +4115,7 @@ export class OracleDatabase {
           const rawAlias = spaceMatch[2].trim();
           const isOperatorEnding = /(?:[-+*/=<>!~|,]|\|\||\b(?:LIKE|IN|IS|AND|OR|NOT|THEN|ELSE|WHEN|CASE|BETWEEN))\s*$/i.test(preceding);
 
-          if (!isOperatorEnding) {
+          if (!isOperatorEnding && !(rawAlias.toUpperCase() === 'END' && /\bCASE\b/i.test(preceding))) {
             if (rawAlias.startsWith('"') && rawAlias.endsWith('"')) {
               expr = preceding;
               alias = rawAlias.slice(1, -1); // Case-sensitive: retain exact casing!
@@ -4382,7 +4382,7 @@ export class OracleDatabase {
     for (const word of wordMatches) {
       const up = word.toUpperCase();
       if (/^(AND|OR|NOT|IS|NULL|LIKE|IN|BETWEEN|ESCAPE|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END)$/i.test(up)) continue;
-      if (/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|NVL|DECODE|TO_CHAR|TO_DATE|TO_NUMBER|NEXT_DAY|ADD_MONTHS|LAST_DAY|MONTHS_BETWEEN|EXTRACT|SYSDATE|CURRENT_DATE)$/i.test(up)) continue;
+      if (/^(UPPER|LOWER|INITCAP|INTICAP|LENGTH|TRIM|SUBSTR|CONCAT|ROUND|TRUNC|MOD|ABS|SIGN|CEIL|FLOOR|SQRT|POWER|NVL|NVL2|NULLIF|COALESCE|DECODE|TO_CHAR|TO_DATE|TO_NUMBER|NEXT_DAY|ADD_MONTHS|LAST_DAY|MONTHS_BETWEEN|EXTRACT|SYSDATE|CURRENT_DATE)$/i.test(up)) continue;
 
       if (upperGroupCols.has(up) || upperProjectedKeys.has(up)) {
         continue;
@@ -5023,13 +5023,50 @@ export class OracleDatabase {
           : valMeta;
       }
 
+      if (fn === 'NVL2') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 3) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        const valMeta = this.evaluateExpressionWithMeta(args[0], row);
+        return (valMeta.value !== null && valMeta.value !== undefined)
+          ? this.evaluateExpressionWithMeta(args[1], row)
+          : this.evaluateExpressionWithMeta(args[2], row);
+      }
+
+      if (fn === 'NULLIF') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length !== 2) throw new OracleError('ORA-00909', 'invalid number of arguments');
+        if (/^NULL$/i.test(args[0].trim())) {
+          throw new OracleError('ORA-00932', 'inconsistent datatypes: expected - got CHAR');
+        }
+        const m1 = this.evaluateExpressionWithMeta(args[0], row);
+        if (m1.value === null || m1.value === undefined) return meta(null);
+        const m2 = this.evaluateExpressionWithMeta(args[1], row);
+        if (m2.value === null || m2.value === undefined) return m1;
+        const isEqual = (m1.isDate && m2.isDate && m1.dateObj && m2.dateObj)
+          ? m1.dateObj.getTime() === m2.dateObj.getTime()
+          : (m1.value === m2.value);
+        return isEqual ? meta(null) : m1;
+      }
+
+      if (fn === 'COALESCE') {
+        const args = this.splitCommaExpressions(argsStr);
+        if (args.length < 2) throw new OracleError('ORA-00938', 'not enough arguments for function COALESCE');
+        for (const arg of args) {
+          const valMeta = this.evaluateExpressionWithMeta(arg, row);
+          if (valMeta.value !== null && valMeta.value !== undefined) {
+            return valMeta;
+          }
+        }
+        return meta(null);
+      }
+
       if (fn === 'DECODE') {
         const args = this.splitCommaExpressions(argsStr);
         if (args.length < 3) throw new OracleError('ORA-00938', 'not enough arguments for function DECODE');
         const target = this.evaluateExpression(args[0], row);
         for (let i = 1; i < args.length - 1; i += 2) {
           const comp = this.evaluateExpression(args[i], row);
-          if (target === comp) {
+          if ((target ?? null) === (comp ?? null)) {
             return this.evaluateExpressionWithMeta(args[i + 1], row);
           }
         }

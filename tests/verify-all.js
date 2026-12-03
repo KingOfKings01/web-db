@@ -1306,6 +1306,77 @@ assertTest("NumFmt: TO_NUMBER('5.5', '00.0') and TO_NUMBER('5.5', '00.00') throw
   toNumMinZeroErr2.type === 'ERROR' && toNumMinZeroErr2.error.code === 'ORA-01722'
 );
 
+// 28. NVL2, NULLIF, COALESCE, and CASE (with and without alias)
+const condFnRes = db.executeScript(`
+  CREATE TABLE Student (
+    id NUMBER NOT NULL,
+    name VARCHAR2(15) NOT NULL,
+    subject VARCHAR2(10) NOT NULL,
+    date_of_join DATE DEFAULT CURRENT_DATE,
+    is_transfer BOOLEAN DEFAULT FALSE,
+    fee FLOAT,
+    gender CHAR,
+    marks NUMBER
+  );
+  INSERT INTO Student VALUES (1, 'Rohan', 'sci', DEFAULT, true, 4700.98, 'M', 90);
+  INSERT INTO Student VALUES (2, 'Sara', 'eng', '12-NOV-26', false, 4800.83, 'F', 80);
+  INSERT INTO Student VALUES (3, ' Riya', 'sci', '12-NOV-26', DEFAULT, 4200.81, 'F', 68);
+  INSERT INTO Student VALUES (4, 'Aman', 'math', '12-NOV-26', DEFAULT, 4200.81, 'M', -10);
+  ALTER TABLE Student ADD (phone VARCHAR2(15));
+  UPDATE Student SET phone = '9820112233' WHERE name = 'Rohan';
+  UPDATE Student SET phone = '9819445566' WHERE name = 'Sara';
+  SELECT name, NVL(phone, 'Not Provided') AS "Contact" FROM student;
+  SELECT name, NVL2(phone, 'Available', 'Not Provided') AS phone_status FROM student;
+  SELECT name, subject, NULLIF(subject, 'sci') AS subj_diff FROM student;
+  SELECT name, marks, CASE WHEN marks >=90 THEN 'A' WHEN marks >= 75 THEN 'B' ELSE 'C' END AS "Grade" FROM student;
+  SELECT name, CASE WHEN marks >=90 THEN 'A' WHEN marks >= 75 THEN 'B' ELSE 'C' END FROM student;
+  SELECT name, subject, DECODE(subject, 'sci', 'Science Dept', 'math', 'Maths Dept', 'eng', 'English Dept', 'Unassigned') AS "Department" FROM student;
+  ALTER TABLE student ADD (email VARCHAR2(15));
+  UPDATE student SET email = 'aman@g.co' WHERE name = 'Aman';
+  SELECT name, COALESCE(phone, email, 'Unknown') AS primary_info FROM student;
+`);
+assertTest("Student conditional script executes without errors", condFnRes.every(r => r.type !== 'ERROR'));
+
+const nvl2Rows = condFnRes[9].rows;
+assertTest("NVL2 returns 'Available' for non-null phone and 'Not Provided' for NULL",
+  nvl2Rows[0].PHONE_STATUS === 'Available' &&
+  nvl2Rows[1].PHONE_STATUS === 'Available' &&
+  nvl2Rows[2].PHONE_STATUS === 'Not Provided' &&
+  nvl2Rows[3].PHONE_STATUS === 'Not Provided'
+);
+
+const nullifRows = condFnRes[10].rows;
+assertTest("NULLIF(subject, 'sci') returns NULL for 'sci' and preserves other subjects",
+  nullifRows[0].SUBJ_DIFF === null &&
+  nullifRows[1].SUBJ_DIFF === 'eng' &&
+  nullifRows[2].SUBJ_DIFF === null &&
+  nullifRows[3].SUBJ_DIFF === 'math'
+);
+
+const caseAliasRows = condFnRes[11].rows;
+const caseNoAliasRows = condFnRes[12].rows;
+const caseNoAliasCol = condFnRes[12].columns[1];
+assertTest("CASE WHEN evaluates grades with and without alias",
+  caseAliasRows.map(r => r.Grade).join(',') === 'A,B,C,C' &&
+  caseNoAliasRows.map(r => r[caseNoAliasCol]).join(',') === 'A,B,C,C'
+);
+
+const coalRows = condFnRes[16].rows;
+assertTest("COALESCE(phone, email, 'Unknown') picks first non-NULL contact",
+  coalRows[0].PRIMARY_INFO === '9820112233' &&
+  coalRows[1].PRIMARY_INFO === '9819445566' &&
+  coalRows[2].PRIMARY_INFO === 'Unknown' &&
+  coalRows[3].PRIMARY_INFO === 'aman@g.co'
+);
+
+assertTest("NULLIF(NULL, 1) throws ORA-00932 and NVL2/COALESCE arg errors throw ORA-00909/ORA-00938",
+  db.executeScript("SELECT NULLIF(NULL, 1) FROM dual;")[0].error.code === 'ORA-00932' &&
+  db.executeScript("SELECT NVL2(1, 2) FROM dual;")[0].error.code === 'ORA-00909' &&
+  db.executeScript("SELECT COALESCE(1) FROM dual;")[0].error.code === 'ORA-00938'
+);
+
+db.executeScript("DROP TABLE Student;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
