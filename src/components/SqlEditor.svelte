@@ -17,6 +17,10 @@
   export let history = [];
   export let onClearHistory = () => {};
   export let onLoadHistoryItem = (sql) => {};
+  export let customSchema = null;
+  export let isRunning = false;
+  export let onCancel = () => {};
+  export let showExport = true;
 
   let host;
   let monaco;
@@ -47,7 +51,7 @@
     'DELETE', 'CREATE', 'TABLE', 'VIEW', 'DROP', 'ALTER', 'TRUNCATE',
     'JOIN', 'INNER JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN', 'CROSS JOIN',
     'NATURAL JOIN', 'NATURAL', 'USING', 'ON',
-    'GROUP BY', 'HAVING', 'ORDER BY', 'ASC', 'DESC', 'DISTINCT', 'AS',
+    'GROUP BY', 'HAVING', 'ORDER BY', 'ASC', 'DESC', 'DISTINCT', 'AS', 'INDEX',
     'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'IS NULL', 'IS NOT NULL',
     'PRIMARY KEY', 'FOREIGN KEY', 'REFERENCES', 'CHECK', 'UNIQUE', 'DEFAULT',
     'UNION', 'ALL', 'INTERSECT', 'MINUS', 'COMMIT', 'ROLLBACK', 'SAVEPOINT',
@@ -65,10 +69,12 @@
   ];
 
   function getSchemaNames() {
-    const tables = [
-      ...Object.values(get(tablesStore)).filter(table => table.name !== 'DUAL'),
-      ...get(comparisonTablesStore)
-    ];
+    const tables = Array.isArray(customSchema)
+      ? customSchema
+      : [
+          ...Object.values(get(tablesStore)).filter(table => table.name !== 'DUAL'),
+          ...get(comparisonTablesStore)
+        ];
     const tableNames = [...new Set(tables.map(table => table.name))];
     const columnNames = [...new Set(tables.flatMap(table => table.columns.map(column => column.name)))];
     return { tables, tableNames, columnNames };
@@ -461,12 +467,22 @@
     </div>
 
     <div class="toolbar-right">
-      <button class="btn btn-run-sql" on:click={handleRun}>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-          <polygon points="5 3 19 12 5 21 5 3"></polygon>
-        </svg>
-        <span>Run</span>
-      </button>
+      {#if isRunning}
+        <button
+          class="btn"
+          style="background-color: var(--error-red); color: #ffffff; border: 1px solid var(--error-red); font-weight: 600;"
+          on:click={onCancel}
+        >
+          <span>Cancel</span>
+        </button>
+      {:else}
+        <button class="btn btn-run-sql" on:click={handleRun}>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="5 3 19 12 5 21 5 3"></polygon>
+          </svg>
+          <span>Run</span>
+        </button>
+      {/if}
 
       <div class="toolbar-separator"></div>
 
@@ -575,13 +591,15 @@
         </svg>
       </button>
 
-      <button class="btn-tool-icon" on:click={onOpenExport} title="Export SQL Script (*.sql)..." aria-label="Export SQL Script">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-          <polyline points="17 8 12 3 7 8"></polyline>
-          <line x1="12" y1="3" x2="12" y2="15"></line>
-        </svg>
-      </button>
+      {#if showExport}
+        <button class="btn-tool-icon" on:click={onOpenExport} title="Export SQL Script (*.sql)..." aria-label="Export SQL Script">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+        </button>
+      {/if}
 
       <button class="btn-tool-icon" on:click={undo} title="Undo (Ctrl+Z)" aria-label="Undo">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

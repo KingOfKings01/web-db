@@ -1,4 +1,19 @@
 import { OracleDatabase, OracleError } from '../src/lib/oracle-engine.js';
+import {
+  VIRTUAL_ROW_COUNT,
+  LAB_PAGE_SIZE,
+  createInitialLabState,
+  getLabStorageBytes,
+  getLabRowAt,
+  fetchLabPage,
+  splitLabStatements,
+  parseLabCommand,
+  parseLabWhere,
+  chooseIndexPlan,
+  resolveIndexedRowIds,
+  buildDummyBPlusTree,
+  COMMUNITY_POOLS
+} from '../src/lib/index-lab-engine.js';
 
 console.log('==============================================');
 console.log('       ORACLE SQL ENGINE COMPREHENSIVE TESTS  ');
@@ -1432,6 +1447,174 @@ assertTest("UNIQUE: ALTER TABLE ADD/DROP CONSTRAINT UNIQUE enforces then release
   alterUniqPass[5].type === 'DDL'
 );
 
+// 30. Doomsday Index Lab (100M Virtual Seed Table, Delta Nodes, 20-Row Pagination, Guardrails, B+ Tree Precedence)
+const labState = createInitialLabState();
+assertTest("IndexLab: virtual row count is 100,000,000 and initial state uses < 512 bytes",
+  VIRTUAL_ROW_COUNT === 100_000_000 && getLabStorageBytes(labState) < 512
+);
+
+let blockedCreateTable = false;
+try { parseLabCommand("CREATE TABLE test_new (id NUMBER);"); } catch (e) { blockedCreateTable = e.message.includes('LAB-0001'); }
+let blockedDropTable = false;
+try { parseLabCommand("DROP TABLE person;"); } catch (e) { blockedDropTable = e.message.includes('LAB-0001'); }
+let blockedAlterCol = false;
+try { parseLabCommand("ALTER TABLE person ADD (extra_col VARCHAR2(20));"); } catch (e) { blockedAlterCol = e.message.includes('LAB-0001'); }
+let blockedInsert = false;
+try { parseLabCommand("INSERT INTO person VALUES (1, 'A', 'B', 20);"); } catch (e) { blockedInsert = e.message.includes('LAB-0004'); }
+assertTest("IndexLab: CREATE TABLE, DROP TABLE, ALTER TABLE ADD col, and INSERT are blocked (fixed PERSON schema)",
+  blockedCreateTable && blockedDropTable && blockedAlterCol && blockedInsert
+);
+
+// Sparse delta UPDATE & DELETE at row #5,000,001 & #5,000,002
+const orig5m = getLabRowAt(5000001, labState);
+labState.updates[5000001] = { FIRST_NAME: 'Priya', AGE: 42 };
+labState.deletes.push(5000002);
+const mod5m = getLabRowAt(5000001, labState);
+const del5m2 = getLabRowAt(5000002, labState);
+assertTest("IndexLab: sparse delta UPDATE modifies row #5,000,001 and DELETE tombstones #5,000,002 with < 1KB storage",
+  orig5m && mod5m.FIRST_NAME === 'Priya' && mod5m.AGE === 42 && mod5m._modified === true &&
+  del5m2 === null && getLabStorageBytes(labState) < 1024
+);
+
+// Verify generated Indian names contain strictly alphabetic letters AND never mix different communities/religions
+function gcd(a, b) { return b === 0 ? a : gcd(b, a % b); }
+const firstToPool = new Map();
+const lastToPool = new Map();
+let coprimePoolsValid = COMMUNITY_POOLS.length === 8;
+for (const p of COMMUNITY_POOLS) {
+  if (gcd(p.firstCount, p.lastCount) !== 1 || gcd(p.a1, p.firstCount) !== 1 || gcd(p.a2, p.lastCount) !== 1) {
+    coprimePoolsValid = false;
+  }
+  for (const fn of p.firstNames) firstToPool.set(fn, p.id);
+  for (const ln of p.lastNames) lastToPool.set(ln, p.id);
+}
+
+let allAlphaNames = true;
+let allSameCommunity = true;
+const cleanState = createInitialLabState();
+for (let i = 1; i <= 10000; i++) {
+  const r = getLabRowAt(i * 19 + 1, cleanState);
+  if (!/^[A-Za-z]+$/.test(r.FIRST_NAME) || !/^[A-Za-z]+$/.test(r.LAST_NAME)) {
+    allAlphaNames = false;
+    break;
+  }
+  if (firstToPool.get(r.FIRST_NAME) !== lastToPool.get(r.LAST_NAME)) {
+    allSameCommunity = false;
+    break;
+  }
+}
+assertTest("IndexLab: community name pools are coprime and every generated row preserves community/religion consistency",
+  coprimePoolsValid && allAlphaNames && allSameCommunity
+);
+
+// 20-row lazy chunk pagination around 50M rows
+const page1 = fetchLabPage({ mode: 'BROWSE', state: labState, page: 1, pageSize: LAB_PAGE_SIZE });
+const pageMid = fetchLabPage({ mode: 'BROWSE', state: labState, page: 250001, pageSize: LAB_PAGE_SIZE });
+assertTest("IndexLab: pagination renders strictly 20 rows across page 1 and page #250,001",
+  page1.rows.length === 20 && page1.rows[0].PERSON_ID === 1 &&
+  pageMid.rows.length === 20 && pageMid.rows[0].PERSON_ID === 5000001 && pageMid.rows[1].PERSON_ID === 5000003
+);
+
+// Unindexed plan uses TABLE ACCESS FULL, then B+ Tree precedence selects first-created index first
+const whereRohanAge = parseLabWhere("first_name = 'Rohan' AND age = 30");
+const planNoIdx = chooseIndexPlan(whereRohanAge, labState.indexes);
+assertTest("IndexLab: 0 indexes -> TABLE ACCESS FULL", planNoIdx.accessType === 'TABLE ACCESS FULL' && planNoIdx.matchedIndex === null);
+
+labState.indexes.push({
+  name: 'PERSON_FIRST_NAME_IDX',
+  tableName: 'PERSON',
+  columns: ['FIRST_NAME'],
+  isUnique: false,
+  createdOrder: 1,
+  treeSummary: buildDummyBPlusTree(['FIRST_NAME'], labState, 1)
+});
+labState.indexes.push({
+  name: 'PERSON_AGE_IDX',
+  tableName: 'PERSON',
+  columns: ['AGE'],
+  isUnique: false,
+  createdOrder: 2,
+  treeSummary: buildDummyBPlusTree(['AGE'], labState, 2)
+});
+
+const planPrecedence = chooseIndexPlan(whereRohanAge, labState.indexes);
+assertTest("IndexLab: multiple indexes check first-created B+ Tree first (PERSON_FIRST_NAME_IDX SELECTED, PERSON_AGE_IDX PREEMPTED)",
+  planPrecedence.matchedIndex?.name === 'PERSON_FIRST_NAME_IDX' &&
+  planPrecedence.precedenceTrace[0].status === 'SELECTED' &&
+  planPrecedence.precedenceTrace[1].status === 'PREEMPTED'
+);
+
+const planMissToSecond = chooseIndexPlan(parseLabWhere("age = 30"), labState.indexes);
+assertTest("IndexLab: querying AGE misses #1 (FIRST_NAME) and uses #2 (AGE)",
+  planMissToSecond.matchedIndex?.name === 'PERSON_AGE_IDX' &&
+  planMissToSecond.precedenceTrace[0].status === 'MISS' &&
+  planMissToSecond.precedenceTrace[1].status === 'SELECTED'
+);
+
+const indexedRohan = resolveIndexedRowIds(planPrecedence, parseLabWhere("first_name = 'Rohan'"), labState);
+const indexedPriya = resolveIndexedRowIds(planPrecedence, parseLabWhere("first_name = 'Priya'"), labState);
+assertTest("IndexLab: indexed lookup returns matching IDs and picks up modified delta row #5,000,001 for 'Priya'",
+  indexedRohan.matchedIds.length > 90000 &&
+  indexedPriya.matchedIds.includes(5000001) &&
+  !indexedRohan.matchedIds.includes(5000002)
+);
+
+const compIdxPlanSame = chooseIndexPlan(parseLabWhere("first_name = 'Rohan' AND last_name = 'Sharma'"), [{
+  name: 'COMP_IDX',
+  tableName: 'PERSON',
+  columns: ['FIRST_NAME', 'LAST_NAME'],
+  isUnique: false,
+  createdOrder: 1
+}]);
+const compResSame = resolveIndexedRowIds(compIdxPlanSame, parseLabWhere("first_name = 'Rohan' AND last_name = 'Sharma'"), cleanState);
+const compIdxPlanCross = chooseIndexPlan(parseLabWhere("first_name = 'Aasif' AND last_name = 'Sharma'"), [{
+  name: 'COMP_IDX',
+  tableName: 'PERSON',
+  columns: ['FIRST_NAME', 'LAST_NAME'],
+  isUnique: false,
+  createdOrder: 1
+}]);
+const compResCross = resolveIndexedRowIds(compIdxPlanCross, parseLabWhere("first_name = 'Aasif' AND last_name = 'Sharma'"), cleanState);
+assertTest("IndexLab: composite lookup finds coherent pairs (Rohan Sharma) and has zero cross-community pairs (Aasif Sharma)",
+  compResSame.matchedIds.length > 1000 &&
+  compResSame.matchedIds.slice(0, 20).every(id => {
+    const r = getLabRowAt(id, cleanState);
+    return r.FIRST_NAME === 'Rohan' && r.LAST_NAME === 'Sharma';
+  }) &&
+  compResCross.matchedIds.length === 0
+);
+
+const splitStmts = splitLabStatements(`
+  -- comment with ; inside
+  UPDATE person SET age = 42 WHERE person_id = 5000001;
+  /* block comment */
+  SELECT * FROM person WHERE first_name = 'Rohan';
+`);
+assertTest("IndexLab: splitLabStatements handles comments and multiple queries cleanly",
+  splitStmts.length === 2 &&
+  parseLabCommand(splitStmts[0]).kind === 'UPDATE' &&
+  parseLabCommand(splitStmts[1]).kind === 'SELECT'
+);
+
+const cmdShowIdx = parseLabCommand("SHOW INDEXES FROM person;");
+const cmdUserIdx = parseLabCommand("SELECT index_name, columns FROM user_indexes WHERE uniqueness = 'NONUNIQUE';");
+const cmdUserIndCols = parseLabCommand("SELECT index_name, column_name, column_position FROM user_ind_columns ORDER BY column_position ASC;");
+assertTest("IndexLab: SHOW INDEXES, USER_INDEXES, and USER_IND_COLUMNS parse cleanly for checking existing indexes",
+  cmdShowIdx.kind === 'SELECT_USER_INDEXES' &&
+  cmdUserIdx.kind === 'SELECT_USER_INDEXES' && cmdUserIdx.selectCols.join(',') === 'INDEX_NAME,COLUMNS' &&
+  cmdUserIndCols.kind === 'SELECT_USER_IND_COLUMNS' && cmdUserIndCols.orderBy?.column === 'COLUMN_POSITION'
+);
+
+const compTreePreview = buildDummyBPlusTree(['LAST_NAME', 'FIRST_NAME'], cleanState, 1);
+assertTest("IndexLab: buildDummyBPlusTree builds 3-key Root -> 4 linked Leaf pages with ROWIDs (r#)",
+  compTreePreview.isComposite === true &&
+  compTreePreview.leaves.length === 4 &&
+  compTreePreview.root.keys.join(' | ') === 'Khan, Aasif | Patel, Hardik | Sharma, Priya' &&
+  compTreePreview.leaves[0].items[0].key === 'Ansari, Zoya' &&
+  compTreePreview.leaves[0].items[0].rowid === 'r7' &&
+  compTreePreview.leaves[3].items[1].key === 'Sharma, Rohan'
+);
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
@@ -1443,4 +1626,3 @@ if (passedCount === totalCount) {
   console.error('>>> SOME TESTS FAILED! <<<');
   process.exit(1);
 }
-

@@ -1,31 +1,32 @@
 <script>
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy } from "svelte";
 
-  export let theme = 'theme-light';
+  export let theme = "theme-light";
   export let isMobileView = false;
   export let onOpenCanvas = () => {};
   export let onResetDb = () => {};
   export let onToggleTheme = () => {};
   export let onSwitchView = () => {};
+  export let onOpenIndexLab = () => {};
 
   let showDropdown = false;
 
   function handleOutsideHeaderClick(event) {
     if (showDropdown) {
       const target = event.target;
-      if (target && !target.closest('.header-view-wrap')) {
+      if (target && !target.closest(".header-view-wrap")) {
         showDropdown = false;
       }
     }
   }
 
   onMount(() => {
-    window.addEventListener('pointerdown', handleOutsideHeaderClick);
+    window.addEventListener("pointerdown", handleOutsideHeaderClick);
   });
 
   onDestroy(() => {
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('pointerdown', handleOutsideHeaderClick);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pointerdown", handleOutsideHeaderClick);
     }
   });
 </script>
@@ -41,13 +42,20 @@
   <div class="header-actions">
     <!-- Unified View Dropdown: Tables, Vertical, Desktop -->
     <div class="header-view-wrap">
-      <button 
-        class="btn btn-secondary header-view-btn" 
+      <button
+        class="btn btn-secondary header-view-btn"
         class:btn-primary-outline={showDropdown}
-        on:click|stopPropagation={() => showDropdown = !showDropdown} 
+        on:click|stopPropagation={() => (showDropdown = !showDropdown)}
         title="Switch Views & Tables"
       >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
           <rect x="3" y="3" width="7" height="7"></rect>
           <rect x="14" y="3" width="7" height="7"></rect>
           <rect x="14" y="14" width="7" height="7"></rect>
@@ -60,13 +68,21 @@
         <div class="header-menu-card">
           <div class="header-menu-title">
             <span>View &amp; Workspace</span>
-            <button class="header-menu-close" on:click={() => showDropdown = false}>✕</button>
+            <button
+              class="header-menu-close"
+              on:click={() => (showDropdown = false)}
+            >
+              ✕
+            </button>
           </div>
 
           <!-- Tables -->
-          <button 
-            class="header-menu-item" 
-            on:click={() => { showDropdown = false; onOpenCanvas(); }}
+          <button
+            class="header-menu-item"
+            on:click={() => {
+              showDropdown = false;
+              onOpenCanvas();
+            }}
           >
             <span class="hmi-icon">📋</span>
             <div class="hmi-text">
@@ -78,15 +94,22 @@
           <div class="header-menu-sep"></div>
 
           <!-- Vertical (Mobile) -->
-          <button 
-            class="header-menu-item" 
-            on:click={() => { 
-              showDropdown = false; 
-              onSwitchView('vertical'); 
+          <button
+            class="header-menu-item"
+            on:click={() => {
+              showDropdown = false;
+              onSwitchView("vertical");
             }}
           >
             <span class="hmi-icon">
-              <svg width="15" height="22" viewBox="0 0 16 24" fill="none" stroke="currentColor" stroke-width="2">
+              <svg
+                width="15"
+                height="22"
+                viewBox="0 0 16 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              >
                 <rect x="1" y="1" width="14" height="22" rx="2"></rect>
                 <line x1="1" y1="14" x2="15" y2="14"></line>
               </svg>
@@ -98,15 +121,22 @@
           </button>
 
           <!-- Landscape (Mobile) -->
-          <button 
-            class="header-menu-item" 
-            on:click={() => { 
-              showDropdown = false; 
-              onSwitchView('landscape'); 
+          <button
+            class="header-menu-item"
+            on:click={() => {
+              showDropdown = false;
+              onSwitchView("landscape");
             }}
           >
             <span class="hmi-icon">
-              <svg width="22" height="15" viewBox="0 0 24 16" fill="none" stroke="currentColor" stroke-width="2">
+              <svg
+                width="22"
+                height="15"
+                viewBox="0 0 24 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              >
                 <rect x="1" y="1" width="22" height="14" rx="2"></rect>
                 <line x1="6" y1="1" x2="6" y2="15"></line>
                 <line x1="18" y1="1" x2="18" y2="15"></line>
@@ -121,18 +151,20 @@
           <div class="header-menu-sep"></div>
 
           <!-- Desktop -->
-          <button 
-            class="header-menu-item" 
+          <button
+            class="header-menu-item"
             class:is-active={!isMobileView}
-            on:click={() => { 
-              showDropdown = false; 
-              onSwitchView('desktop');
+            on:click={() => {
+              showDropdown = false;
+              onSwitchView("desktop");
             }}
           >
             <span class="hmi-icon">💻</span>
             <div class="hmi-text">
               <strong>Desktop</strong>
-              <small>Full 3-pane IDE workspace {!isMobileView ? '(Active)' : ''}</small>
+              <small>
+                Full 3-pane IDE workspace {!isMobileView ? "(Active)" : ""}
+              </small>
             </div>
             {#if !isMobileView}
               <span class="hmi-active-badge">Active</span>
@@ -142,21 +174,59 @@
       {/if}
     </div>
 
-    <button class="btn btn-secondary" on:click={onResetDb} title="Reset all tables back to sample data">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    <button
+      class="btn btn-secondary btn-index-lab"
+      on:click={onOpenIndexLab}
+      title="Open isolated 100M-row Indexing Lab"
+    >
+      <span class="lab-dot"></span>
+      <span>Index Lab</span>
+    </button>
+
+    <button
+      class="btn btn-secondary"
+      on:click={onResetDb}
+      title="Reset all tables back to sample data"
+    >
+      <svg
+        width="15"
+        height="15"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
         <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
         <path d="M3 3v5h5"></path>
       </svg>
       <span>Reset DB</span>
     </button>
 
-    <button class="btn btn-icon" on:click={onToggleTheme} title="Toggle Light / Dark mode">
-      {#if theme === 'theme-light'}
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    <button
+      class="btn btn-icon"
+      on:click={onToggleTheme}
+      title="Toggle Light / Dark mode"
+    >
+      {#if theme === "theme-light"}
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
           <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
         </svg>
       {:else}
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
           <circle cx="12" cy="12" r="5"></circle>
           <line x1="12" y1="1" x2="12" y2="3"></line>
           <line x1="12" y1="21" x2="12" y2="23"></line>
@@ -169,7 +239,6 @@
         </svg>
       {/if}
     </button>
-
   </div>
 </header>
 
@@ -187,6 +256,27 @@
     font-weight: 600;
   }
 
+  .btn-index-lab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    border-color: rgba(13, 148, 136, 0.45) !important;
+  }
+
+  .btn-index-lab:hover {
+    border-color: #0d9488 !important;
+    color: #0f766e !important;
+  }
+
+  .lab-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #10b981;
+    display: inline-block;
+  }
+
   .header-menu-card {
     position: absolute;
     top: calc(100% + 6px);
@@ -195,7 +285,9 @@
     background: var(--bg-surface);
     border: 1px solid var(--border-medium);
     border-radius: 10px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow:
+      0 16px 40px rgba(0, 0, 0, 0.4),
+      0 4px 12px rgba(0, 0, 0, 0.15);
     z-index: 99999 !important;
     display: flex;
     flex-direction: column;
@@ -206,8 +298,14 @@
   }
 
   @keyframes menuDropFade {
-    from { opacity: 0; transform: translateY(-4px); }
-    to { opacity: 1; transform: translateY(0); }
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
   }
 
   .header-menu-title {

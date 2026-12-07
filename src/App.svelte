@@ -13,6 +13,7 @@
   import NewConnectionModal from './components/NewConnectionModal.svelte';
   import ExportModal from './components/ExportModal.svelte';
   import ImportModal from './components/ImportModal.svelte';
+  import IndexLabPage from './components/IndexLabPage.svelte';
 
   const DEFAULT_QUERY = `-- Demo Queries (Insert & Select)
 SELECT name, course_id FROM students;
@@ -55,7 +56,26 @@ SELECT * FROM courses;`;
 
   const VIEW_MODE_STORAGE_KEY = 'ORACLE_STUDIO_VIEW_MODE_V1';
   let currentViewMode = 'desktop'; // 'desktop' | 'vertical' | 'landscape'
+  let activePage = typeof window !== 'undefined' && window.location.hash === '#/index-lab' ? 'index-lab' : 'studio';
   $: activeMobile = currentViewMode === 'vertical' || currentViewMode === 'landscape';
+
+  function openIndexLab() {
+    activePage = 'index-lab';
+    try {
+      if (typeof window !== 'undefined' && window.location.hash !== '#/index-lab') {
+        window.location.hash = '#/index-lab';
+      }
+    } catch (_) {}
+  }
+
+  function exitIndexLab() {
+    activePage = 'studio';
+    try {
+      if (typeof window !== 'undefined' && window.location.hash === '#/index-lab') {
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    } catch (_) {}
+  }
 
   function handleSwitchView(mode) {
     if (mode === 'vertical' || mode === 'landscape' || mode === 'desktop') {
@@ -578,7 +598,12 @@ SELECT * FROM courses;`;
       clampSidebarWidths();
     }
 
+    function handleHashChange() {
+      activePage = window.location.hash === '#/index-lab' ? 'index-lab' : 'studio';
+    }
+
     checkViewport();
+    window.addEventListener('hashchange', handleHashChange);
     window.addEventListener('resize', checkViewport);
     window.addEventListener('mouseup', stopSplitterResize);
     window.addEventListener('pointerup', stopSplitterResize);
@@ -587,6 +612,7 @@ SELECT * FROM courses;`;
     window.addEventListener('blur', stopSidebarResize);
 
     return () => {
+      window.removeEventListener('hashchange', handleHashChange);
       window.removeEventListener('resize', checkViewport);
       window.removeEventListener('mouseup', stopSplitterResize);
       window.removeEventListener('pointerup', stopSplitterResize);
@@ -597,7 +623,9 @@ SELECT * FROM courses;`;
   });
 </script>
 
-{#if activeMobile}
+{#if activePage === 'index-lab'}
+  <IndexLabPage {theme} onToggleTheme={handleToggleTheme} onExitLab={exitIndexLab} />
+{:else if activeMobile}
   <MobileKeyboardStudio
     bind:code={editorCode}
     {theme}
@@ -620,6 +648,7 @@ SELECT * FROM courses;`;
       onOpenCanvas={() => isCanvasOpen = true}
       onResetDb={handleResetDb}
       onToggleTheme={handleToggleTheme}
+      onOpenIndexLab={openIndexLab}
     />
 
     <main class="app-body" bind:this={appBodyEl}>
