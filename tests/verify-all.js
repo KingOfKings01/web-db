@@ -1377,6 +1377,61 @@ assertTest("NULLIF(NULL, 1) throws ORA-00932 and NVL2/COALESCE arg errors throw 
 
 db.executeScript("DROP TABLE Student;");
 
+// 29. UNIQUE Constraints (inline, table-level composite, ALTER TABLE, NULL handling, INSERT/UPDATE duplicates)
+const uniqSetup = db.executeScript(`
+  CREATE TABLE UQ_USERS (
+    id INT UNIQUE,
+    email VARCHAR2(50) CONSTRAINT uq_user_email UNIQUE,
+    first_name VARCHAR2(30),
+    last_name VARCHAR2(30),
+    CONSTRAINT uq_full_name UNIQUE (first_name, last_name)
+  );
+  INSERT INTO UQ_USERS VALUES (1, 'a@test.com', 'Ada', 'Lovelace');
+  INSERT INTO UQ_USERS VALUES (2, NULL, 'Ada', 'Smith');
+  INSERT INTO UQ_USERS VALUES (3, NULL, 'Grace', 'Hopper');
+`);
+assertTest("UNIQUE: inline, composite UNIQUE, and multiple NULLs insert cleanly", uniqSetup.every(r => r.type !== 'ERROR'));
+
+const uniqDupId = db.executeScript("INSERT INTO UQ_USERS VALUES (1, 'other@test.com', 'Linus', 'Torvalds');")[0];
+const uniqDupEmail = db.executeScript("INSERT INTO UQ_USERS VALUES (4, 'a@test.com', 'Alan', 'Turing');")[0];
+const uniqDupComp = db.executeScript("INSERT INTO UQ_USERS VALUES (5, 'new@test.com', 'Ada', 'Lovelace');")[0];
+const uniqDupMulti = db.executeScript("INSERT INTO UQ_USERS VALUES (6, 'x@test.com', 'Bob', 'One'), (6, 'y@test.com', 'Bob', 'Two');")[0];
+const uniqDupUpd = db.executeScript("UPDATE UQ_USERS SET email = 'a@test.com' WHERE id = 2;")[0];
+assertTest("UNIQUE: duplicate INSERT (single/multi-row/composite) and duplicate UPDATE all throw ORA-00001",
+  uniqDupId.type === 'ERROR' && uniqDupId.error.code === 'ORA-00001' &&
+  uniqDupEmail.type === 'ERROR' && uniqDupEmail.error.code === 'ORA-00001' &&
+  uniqDupComp.type === 'ERROR' && uniqDupComp.error.code === 'ORA-00001' &&
+  uniqDupMulti.type === 'ERROR' && uniqDupMulti.error.code === 'ORA-00001' &&
+  uniqDupUpd.type === 'ERROR' && uniqDupUpd.error.code === 'ORA-00001'
+);
+
+const alterUniqRes = db.executeScript(`
+  ALTER TABLE UQ_USERS ADD phone VARCHAR2(20);
+  UPDATE UQ_USERS SET phone = '111' WHERE id = 1;
+  UPDATE UQ_USERS SET phone = '111' WHERE id = 2;
+  ALTER TABLE UQ_USERS ADD CONSTRAINT uq_phone UNIQUE (phone);
+`);
+assertTest("UNIQUE: ALTER TABLE ADD CONSTRAINT UNIQUE fails with ORA-00001 when duplicates already exist",
+  alterUniqRes[3].type === 'ERROR' && alterUniqRes[3].error.code === 'ORA-00001'
+);
+
+const alterUniqPass = db.executeScript(`
+  UPDATE UQ_USERS SET phone = '222' WHERE id = 2;
+  ALTER TABLE UQ_USERS ADD CONSTRAINT uq_phone UNIQUE (phone);
+  INSERT INTO UQ_USERS VALUES (10, 'ten@test.com', 'Ken', 'Thompson', '111');
+  ALTER TABLE UQ_USERS DROP CONSTRAINT uq_phone;
+  INSERT INTO UQ_USERS VALUES (11, 'eleven@test.com', 'Dennis', 'Ritchie', '111');
+  DROP TABLE UQ_USERS;
+`);
+assertTest("UNIQUE: ALTER TABLE ADD/DROP CONSTRAINT UNIQUE enforces then releases uniqueness cleanly",
+  alterUniqPass[0].type === 'DML' &&
+  alterUniqPass[1].type === 'DDL' &&
+  alterUniqPass[2].type === 'ERROR' && alterUniqPass[2].error.code === 'ORA-00001' &&
+  alterUniqPass[3].type === 'DDL' &&
+  alterUniqPass[4].type === 'DML' &&
+  alterUniqPass[5].type === 'DDL'
+);
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

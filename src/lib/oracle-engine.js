@@ -397,6 +397,23 @@ export class OracleDatabase {
     if (!targetTables[upper]) throw new OracleError('ORA-00942', 'table or view does not exist');
     delete targetTables[upper];
     if (this.db.tables && this.db.tables[upper]) delete this.db.tables[upper];
+
+    // Clean up indexes and unique constraints belonging to this table
+    const targetDbObj = this.db.databases[active];
+    const targetIndexes = targetDbObj ? (targetDbObj.indexes || (targetDbObj.indexes = {})) : this.getIndexes();
+    for (const idxName of Object.keys(targetIndexes)) {
+      if (targetIndexes[idxName].tableName === upper) {
+        delete targetIndexes[idxName];
+      }
+    }
+    if (this.db.indexes) {
+      for (const idxName of Object.keys(this.db.indexes)) {
+        if (this.db.indexes[idxName].tableName === upper) {
+          delete this.db.indexes[idxName];
+        }
+      }
+    }
+
     this.notifyChange();
     return { type: 'DDL', message: `Table '${upper}' dropped.` };
   }
@@ -1836,6 +1853,7 @@ export class OracleDatabase {
     const { parts: colDefsRaw, hasTrailingComma } = this.splitColumnDefs(tableMatch[2]);
     const columns = [];
     const primaryKeys = [];
+    const uniqueConstraints = [];
 
     for (let def of colDefsRaw) {
       def = def.trim();
@@ -1844,8 +1862,19 @@ export class OracleDatabase {
       const pkMatch = def.match(/^CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+PRIMARY\s+KEY\s*\(([^)]+)\)$/i) ||
                       def.match(/^PRIMARY\s+KEY\s*\(([^)]+)\)$/i);
       if (pkMatch) {
-        const pkCols = (pkMatch[2] || pkMatch[1]).split(',').map(c => c.trim().toUpperCase());
+        const pkCols = (pkMatch[2] || pkMatch[1]).split(',').map(c => c.trim().replace(/^"|"$/g, '').toUpperCase());
         primaryKeys.push(...pkCols);
+        continue;
+      }
+
+      const tblUniqMatch = def.match(/^(?:CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+)?UNIQUE\s*\(([^)]+)\)$/i);
+      if (tblUniqMatch) {
+        const uqName = tblUniqMatch[1] ? tblUniqMatch[1].toUpperCase() : null;
+        const uqCols = tblUniqMatch[2].split(',').map(c => c.trim().replace(/^"|"$/g, '').toUpperCase()).filter(Boolean);
+        if (uqCols.length === 0) {
+          throw new OracleError('ORA-00904', ': invalid identifier');
+        }
+        uniqueConstraints.push({ name: uqName, columns: uqCols });
         continue;
       }
 
@@ -1872,6 +1901,7 @@ export class OracleDatabase {
       rest = rest.slice(typeMatch[0].length).trim();
 
       let isPk = false;
+      let isUnique = false;
       let nullable = true;
       let defaultValue = undefined;
       let hasDefault = false;
@@ -1934,8 +1964,13 @@ export class OracleDatabase {
           continue;
         }
 
-        const uniqMatch = rest.match(/^(?:CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+)?UNIQUE/i);
+        const uniqMatch = rest.match(/^(?:CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+)?UNIQUE\b/i);
         if (uniqMatch) {
+          isUnique = true;
+          uniqueConstraints.push({
+            name: uniqMatch[1] ? uniqMatch[1].toUpperCase() : null,
+            columns: [colName]
+          });
           rest = rest.slice(uniqMatch[0].length).trim();
           continue;
         }
@@ -1969,6 +2004,7 @@ export class OracleDatabase {
         name: colName,
         type: rawType,
         isPk: isPk,
+        isUnique: isUnique,
         nullable: nullable,
         hasDefault: hasDefault,
         defaultValue: defaultValue
@@ -1987,6 +2023,19 @@ export class OracleDatabase {
       }
     }
 
+    // Validate all declared UNIQUE constraints upfront before storing table
+    for (const uq of uniqueConstraints) {
+      for (const colName of uq.columns) {
+        const colMeta = columns.find(c => c.name === colName);
+        if (!colMeta) {
+          throw new OracleError('ORA-00904', `"${colName}": invalid identifier`);
+        }
+        if (uq.columns.length === 1) {
+          colMeta.isUnique = true;
+        }
+      }
+    }
+
     targetTables[tableName] = {
       name: tableName,
       columns: columns,
@@ -1996,12 +2045,67 @@ export class OracleDatabase {
       this.db.tables[tableName] = targetTables[tableName];
     }
 
+    const targetDbObj = this.db.databases[active];
+    const targetIndexes = targetDbObj ? (targetDbObj.indexes || (targetDbObj.indexes = {})) : this.getIndexes();
+    for (const uq of uniqueConstraints) {
+      this.registerUniqueConstraint(tableName, uq.columns, uq.name, targetIndexes, []);
+    }
+
     this.notifyChange();
     return {
       type: 'DDL',
       command: sql,
       message: 'Table created.'
     };
+  }
+
+  registerUniqueConstraint(tableName, cols, constraintName = null, targetIndexes = null, rowsOverride = null) {
+    const table = this.getTable(tableName);
+    const indexes = targetIndexes || this.getIndexes();
+    const upperCols = cols.map(c => c.toUpperCase());
+
+    if (table) {
+      for (const colName of upperCols) {
+        if (!table.columns.some(c => c.name === colName)) {
+          throw new OracleError('ORA-00904', `"${colName}": invalid identifier`);
+        }
+      }
+    }
+
+    let idxName = constraintName ? constraintName.toUpperCase() : `${tableName}_${upperCols.join('_')}_UQ`;
+    if (constraintName && indexes[idxName]) {
+      throw new OracleError('ORA-02264', 'name already used by an existing constraint');
+    }
+    let suffix = 1;
+    while (indexes[idxName]) {
+      suffix++;
+      idxName = `${tableName}_${upperCols.join('_')}_UQ${suffix}`;
+    }
+
+    const rowsToCheck = rowsOverride !== null ? rowsOverride : (table ? table.rows : []);
+    const seenKeys = new Set();
+    for (const row of rowsToCheck) {
+      const allNull = upperCols.every(c => row[c] === null || row[c] === undefined);
+      if (allNull) continue;
+      const key = upperCols.map(c => (row[c] === null || row[c] === undefined) ? '\x00NULL\x00' : String(row[c])).join('\x01');
+      if (seenKeys.has(key)) {
+        throw new OracleError('ORA-00001', `unique constraint (${idxName}) violated`);
+      }
+      seenKeys.add(key);
+    }
+
+    indexes[idxName] = {
+      name: idxName,
+      tableName,
+      isUnique: true,
+      isConstraint: true,
+      columns: upperCols.map(c => ({ name: c, order: 'ASC' })),
+      created: this.formatSysdate()
+    };
+    if (this.db.indexes) {
+      this.db.indexes[idxName] = indexes[idxName];
+    }
+    return idxName;
   }
 
   execCreateIndex(sql) {
@@ -2356,6 +2460,72 @@ export class OracleDatabase {
       return this.renameTable(renameMatch[1], renameMatch[2]);
     }
 
+    const addConstraintUniqMatch = clean.match(/^ALTER\s+TABLE\s+([a-zA-Z0-9_$#]+)\s+ADD\s+(?:CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+)?UNIQUE\s*\(([^)]+)\)$/i);
+    if (addConstraintUniqMatch) {
+      const tableName = addConstraintUniqMatch[1].toUpperCase();
+      const table = this.getTable(tableName);
+      if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
+
+      const constraintName = addConstraintUniqMatch[2] ? addConstraintUniqMatch[2].toUpperCase() : null;
+      const uqCols = addConstraintUniqMatch[3].split(',').map(c => c.trim().replace(/^"|"$/g, '').toUpperCase()).filter(Boolean);
+      if (uqCols.length === 0) throw new OracleError('ORA-00904', ': invalid identifier');
+
+      this.registerUniqueConstraint(tableName, uqCols, constraintName);
+      if (uqCols.length === 1) {
+        const colMeta = table.columns.find(c => c.name === uqCols[0]);
+        if (colMeta) colMeta.isUnique = true;
+      }
+      this.notifyChange();
+      return { type: 'DDL', command: sql, message: 'Table altered.' };
+    }
+
+    const dropConstraintMatch = clean.match(/^ALTER\s+TABLE\s+([a-zA-Z0-9_$#]+)\s+DROP\s+CONSTRAINT\s+([a-zA-Z0-9_$#]+)/i);
+    if (dropConstraintMatch) {
+      const tableName = dropConstraintMatch[1].toUpperCase();
+      const table = this.getTable(tableName);
+      if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
+
+      const constraintName = dropConstraintMatch[2].toUpperCase();
+      const indexes = this.getIndexes();
+      if (!indexes[constraintName] || indexes[constraintName].tableName !== tableName) {
+        throw new OracleError('ORA-02443', 'Cannot drop constraint - nonexistent constraint');
+      }
+      delete indexes[constraintName];
+      if (this.db.indexes && this.db.indexes[constraintName]) {
+        delete this.db.indexes[constraintName];
+      }
+      this.notifyChange();
+      return { type: 'DDL', command: sql, message: 'Table altered.' };
+    }
+
+    const modifyMatch = clean.match(/^ALTER\s+TABLE\s+([a-zA-Z0-9_$#]+)\s+MODIFY\s+\(?\s*([a-zA-Z0-9_$#]+)\s+([\s\S]+?)\s*\)?$/i);
+    if (modifyMatch) {
+      const tableName = modifyMatch[1].toUpperCase();
+      const table = this.getTable(tableName);
+      if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
+
+      const colName = modifyMatch[2].toUpperCase();
+      const colMeta = table.columns.find(c => c.name === colName);
+      if (!colMeta) throw new OracleError('ORA-00904', `"${colName}": invalid identifier`);
+
+      const rest = modifyMatch[3].trim();
+      const modUniqMatch = rest.match(/(?:CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+)?\bUNIQUE\b/i);
+      if (modUniqMatch) {
+        this.registerUniqueConstraint(tableName, [colName], modUniqMatch[1] || null);
+        colMeta.isUnique = true;
+      }
+      if (/\bNOT\s+NULL\b/i.test(rest)) {
+        if (table.rows.some(r => r[colName] === null || r[colName] === undefined)) {
+          throw new OracleError('ORA-02296', `cannot enable - null values found`);
+        }
+        colMeta.nullable = false;
+      } else if (/\bNULL\b/i.test(rest)) {
+        colMeta.nullable = true;
+      }
+      this.notifyChange();
+      return { type: 'DDL', command: sql, message: 'Table altered.' };
+    }
+
     const addMatch = sql.match(/^ALTER\s+TABLE\s+([a-zA-Z0-9_$#]+)\s+ADD\s+\(?\s*([a-zA-Z0-9_$#]+)\s+([a-zA-Z0-9_(),\s]+?)\s*\)?$/i);
     if (addMatch) {
       const tableName = addMatch[1].toUpperCase();
@@ -2397,16 +2567,25 @@ export class OracleDatabase {
       }
 
       if (/\bNOT\s+NULL\b/i.test(rest)) nullable = false;
+      const addUniqMatch = rest.match(/(?:CONSTRAINT\s+([a-zA-Z0-9_$#]+)\s+)?\bUNIQUE\b/i);
+      const isUniqueCol = !!addUniqMatch;
+
+      const rowFillVal = (hasDefault && defaultValue !== undefined) ? defaultValue : null;
+      if (isUniqueCol) {
+        const stagedExisting = table.rows.map(r => ({ ...r, [colName]: rowFillVal }));
+        this.registerUniqueConstraint(tableName, [colName], addUniqMatch[1] || null, null, stagedExisting);
+      }
 
       table.columns.push({
         name: colName,
         type: colType,
+        isUnique: isUniqueCol,
         nullable: nullable,
         hasDefault: hasDefault,
         defaultValue: defaultValue
       });
       for (const row of table.rows) {
-        row[colName] = (hasDefault && defaultValue !== undefined) ? defaultValue : null;
+        row[colName] = rowFillVal;
       }
       this.notifyChange();
       return { type: 'DDL', command: sql, message: 'Table altered.' };
@@ -2427,6 +2606,16 @@ export class OracleDatabase {
       table.columns.splice(idx, 1);
       for (const row of table.rows) {
         delete row[colName];
+      }
+      const indexes = this.getIndexes();
+      for (const idxName of Object.keys(indexes)) {
+        const entry = indexes[idxName];
+        if (entry.tableName === tableName && (entry.columns || []).some(c => c.name === colName)) {
+          delete indexes[idxName];
+          if (this.db.indexes && this.db.indexes[idxName]) {
+            delete this.db.indexes[idxName];
+          }
+        }
       }
       this.notifyChange();
       return { type: 'DDL', command: sql, message: 'Table altered.' };
@@ -2820,7 +3009,7 @@ export class OracleDatabase {
         throw new OracleError('ORA-01400', `cannot insert NULL into ("STUDENT"."${tableName}"."${colName}")`);
       }
 
-      if (parsedVal !== null && parsedVal !== undefined && colMeta.type.includes('NUMBER')) {
+      if (parsedVal !== null && parsedVal !== undefined && /^(NUMBER|NUMERIC|DECIMAL|INT|INTEGER|SMALLINT|FLOAT)\b/.test(colMeta.type)) {
         if (typeof parsedVal !== 'number' && isNaN(Number(parsedVal))) {
           throw new OracleError('ORA-01722', 'invalid number');
         }
@@ -3321,7 +3510,7 @@ export class OracleDatabase {
           if ((val === null || val === undefined) && !colMeta.nullable) {
             throw new OracleError('ORA-01407', `cannot update ("STUDENT"."${tableName}"."${assign.col}") to NULL`);
           }
-          if (val !== null && val !== undefined && colMeta.type.includes('NUMBER')) {
+          if (val !== null && val !== undefined && /^(NUMBER|NUMERIC|DECIMAL|INT|INTEGER|SMALLINT|FLOAT)\b/.test(colMeta.type)) {
             if (typeof val !== 'number' && isNaN(Number(val))) {
               throw new OracleError('ORA-01722', 'invalid number');
             }
