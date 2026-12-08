@@ -1615,6 +1615,58 @@ assertTest("IndexLab: buildDummyBPlusTree builds 3-key Root -> 4 linked Leaf pag
   compTreePreview.leaves[3].items[1].key === 'Sharma, Rohan'
 );
 
+// 31. Ambiguous Column Detection in JOINs (ORA-00918: column ambiguously defined)
+db.executeScript(`
+  CREATE TABLE Student (id NUMBER, name VARCHAR2(50), course_id NUMBER);
+  CREATE TABLE Course (course_id NUMBER, course_name VARCHAR2(50));
+`);
+
+const ambigEmpty = db.executeScript(
+  "SELECT name, course_id FROM Student JOIN Course ON Course.course_id = Student.course_id;"
+)[0];
+assertTest("JOIN ambiguity: unqualified shared column throws ORA-00918 even on empty tables",
+  ambigEmpty.type === 'ERROR' && ambigEmpty.error.code === 'ORA-00918'
+);
+
+db.executeScript(`
+  INSERT INTO Student VALUES (1, 'Aarav', 101);
+  INSERT INTO Student VALUES (2, 'Priya', 102);
+  INSERT INTO Course VALUES (101, 'SQL');
+  INSERT INTO Course VALUES (102, 'PL/SQL');
+`);
+
+const ambigJoin = db.executeScript("SELECT name, course_id FROM Student JOIN Course ON Course.course_id = Student.course_id;")[0];
+const ambigComma = db.executeScript("SELECT name, course_id FROM Student, Course WHERE Student.course_id = Course.course_id;")[0];
+const ambigWhere = db.executeScript("SELECT name, Course.course_id FROM Student JOIN Course ON Student.course_id = Course.course_id WHERE course_id = 101;")[0];
+const ambigOrder = db.executeScript("SELECT name, Course.course_name FROM Student JOIN Course ON Student.course_id = Course.course_id ORDER BY course_id;")[0];
+const ambigGroup = db.executeScript("SELECT name, COUNT(*) FROM Student JOIN Course ON Student.course_id = Course.course_id GROUP BY course_id, name;")[0];
+const ambigAgg = db.executeScript("SELECT COUNT(course_id) FROM Student JOIN Course ON Student.course_id = Course.course_id;")[0];
+const ambigOn = db.executeScript("SELECT name FROM Student JOIN Course ON course_id = 101;")[0];
+const ambigSelf = db.executeScript("SELECT name FROM Student s1 JOIN Student s2 ON s1.id = s2.id;")[0];
+assertTest("JOIN ambiguity: ORA-00918 throws for unqualified shared columns across SELECT, comma JOIN, WHERE, ORDER BY, GROUP BY, aggregates, ON, and self-joins",
+  ambigJoin.type === 'ERROR' && ambigJoin.error.code === 'ORA-00918' &&
+  ambigComma.type === 'ERROR' && ambigComma.error.code === 'ORA-00918' &&
+  ambigWhere.type === 'ERROR' && ambigWhere.error.code === 'ORA-00918' &&
+  ambigOrder.type === 'ERROR' && ambigOrder.error.code === 'ORA-00918' &&
+  ambigGroup.type === 'ERROR' && ambigGroup.error.code === 'ORA-00918' &&
+  ambigAgg.type === 'ERROR' && ambigAgg.error.code === 'ORA-00918' &&
+  ambigOn.type === 'ERROR' && ambigOn.error.code === 'ORA-00918' &&
+  ambigSelf.type === 'ERROR' && ambigSelf.error.code === 'ORA-00918'
+);
+
+const okQualified = db.executeScript("SELECT name, Course.course_id FROM Student JOIN Course ON Course.course_id = Student.course_id;")[0];
+const okUsing = db.executeScript("SELECT name, course_id FROM Student JOIN Course USING (course_id);")[0];
+const okNatural = db.executeScript("SELECT name, course_id FROM Student NATURAL JOIN Course;")[0];
+const okOrderAlias = db.executeScript("SELECT s.name, s.course_id AS cid FROM Student s JOIN Course c ON s.course_id = c.course_id ORDER BY cid DESC;")[0];
+assertTest("JOIN ambiguity: qualified columns, USING, NATURAL JOIN, and unique ORDER BY alias all execute cleanly",
+  okQualified.type === 'SELECT' && okQualified.rows.length === 2 &&
+  okUsing.type === 'SELECT' && okUsing.rows.length === 2 &&
+  okNatural.type === 'SELECT' && okNatural.rows.length === 2 &&
+  okOrderAlias.type === 'SELECT' && okOrderAlias.rows[0].CID === 102
+);
+
+db.executeScript("DROP TABLE Student; DROP TABLE Course;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

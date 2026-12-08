@@ -3776,6 +3776,18 @@ export class OracleDatabase {
     }
 
     let dataset = isFromLess ? [{ __FROM_LESS__: true }] : this.resolveFromClause(fromPart);
+    if (!isFromLess) {
+      const schemaInfo = this.getFromSchemaInfo(fromPart);
+      if (schemaInfo.ambiguousCols.size > 0) {
+        this.validateAmbiguousColumnsInSelect(schemaInfo.sentinelRow, {
+          selectExpressions,
+          wherePart,
+          groupByPart,
+          havingPart,
+          orderByPart
+        });
+      }
+    }
 
     if (wherePart) {
       const resolvedWhere = this.resolveWhereSubqueries(wherePart);
@@ -3868,7 +3880,7 @@ export class OracleDatabase {
 
   resolveFromClause(fromClause) {
     const joinRegex = /\s+(NATURAL\s+(?:(?:INNER|LEFT(?:\s+OUTER)?|RIGHT(?:\s+OUTER)?|FULL(?:\s+OUTER)?)\s+)?JOIN|INNER\s+JOIN|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN)\s+/i;
-    
+
     if (joinRegex.test(fromClause)) {
       return this.resolveExplicitJoins(fromClause);
     }
@@ -3886,7 +3898,7 @@ export class OracleDatabase {
         const temp = [];
         for (const left of combined) {
           for (const right of rows) {
-            temp.push(Object.assign({}, left, right));
+            temp.push(this.mergeJoinedRows(left, right));
           }
         }
         combined = temp;
@@ -3894,6 +3906,164 @@ export class OracleDatabase {
     }
 
     return combined || [];
+  }
+
+  mergeJoinedRows(left, right, coalesceCols = null) {
+    const merged = Object.assign({}, left, right);
+    const ambiguous = new Set([
+      ...(left && left.__ambiguousCols ? left.__ambiguousCols : []),
+      ...(right && right.__ambiguousCols ? right.__ambiguousCols : [])
+    ]);
+    const coalesceSet = new Set((coalesceCols || []).map(c => c.toUpperCase()));
+
+    if (left && right) {
+      for (const k of Object.keys(left)) {
+        if (k.includes('.')) continue;
+        if (Object.prototype.hasOwnProperty.call(right, k)) {
+          if (coalesceSet.has(k)) {
+            merged[k] = (left[k] !== null && left[k] !== undefined) ? left[k] : right[k];
+          } else {
+            ambiguous.add(k);
+          }
+        }
+      }
+    }
+
+    Object.defineProperty(merged, '__ambiguousCols', {
+      value: ambiguous,
+      enumerable: false,
+      configurable: true
+    });
+    return merged;
+  }
+
+  getFromSchemaInfo(fromClause) {
+    const joinRegex = /\s+(NATURAL\s+(?:(?:INNER|LEFT(?:\s+OUTER)?|RIGHT(?:\s+OUTER)?|FULL(?:\s+OUTER)?)\s+)?JOIN|INNER\s+JOIN|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN)\s+/i;
+    const seenCols = new Set();
+    const ambiguousCols = new Set();
+    const sentinelRow = {};
+
+    const addTableCols = (tableName, alias, coalesceSet = null) => {
+      const cols = this.getTableColumnNames(tableName);
+      const pfx = (alias || tableName).toUpperCase();
+      const tbl = tableName.toUpperCase();
+      for (const c of cols) {
+        const colUpper = c.toUpperCase();
+        if (seenCols.has(colUpper)) {
+          if (!coalesceSet || !coalesceSet.has(colUpper)) {
+            ambiguousCols.add(colUpper);
+          }
+        } else {
+          seenCols.add(colUpper);
+        }
+        sentinelRow[colUpper] = null;
+        sentinelRow[`${pfx}.${colUpper}`] = null;
+        sentinelRow[`${tbl}.${colUpper}`] = null;
+      }
+    };
+
+    if (joinRegex.test(fromClause)) {
+      const parts = fromClause.split(joinRegex);
+      const first = this.parseTableRef(parts[0].trim());
+      addTableCols(first.tableName, first.alias);
+
+      for (let i = 1; i < parts.length; i += 2) {
+        const joinType = parts[i].toUpperCase().replace(/\s+/g, ' ');
+        const targetStr = parts[i + 1].trim();
+        let tablePart = targetStr;
+        let joinCols = null;
+
+        const usingMatch = targetStr.match(/\bUSING\s*\(([\s\S]+?)\)/i);
+        const onIdx = targetStr.search(/\bON\b/i);
+        if (usingMatch) {
+          tablePart = targetStr.substring(0, usingMatch.index).trim();
+          joinCols = usingMatch[1].split(',').map(c => c.trim().toUpperCase());
+        } else if (onIdx !== -1) {
+          tablePart = targetStr.substring(0, onIdx).trim();
+        }
+
+        const target = this.parseTableRef(tablePart);
+        if (joinType.startsWith('NATURAL')) {
+          const rightCols = this.getTableColumnNames(target.tableName);
+          joinCols = rightCols.filter(c => seenCols.has(c.toUpperCase())).map(c => c.toUpperCase());
+        }
+        addTableCols(target.tableName, target.alias, joinCols ? new Set(joinCols) : null);
+
+        if (onIdx !== -1 && ambiguousCols.size > 0) {
+          const onCondition = targetStr.substring(onIdx + 2).trim();
+          Object.defineProperty(sentinelRow, '__ambiguousCols', {
+            value: new Set(ambiguousCols),
+            enumerable: false,
+            configurable: true
+          });
+          this.tryValidateAmbiguousOnly(() => this.evaluateWhereCondition(sentinelRow, onCondition));
+        }
+      }
+    } else {
+      const tableRefs = this.splitCommaExpressions(fromClause);
+      for (const tRef of tableRefs) {
+        const { tableName, alias } = this.parseTableRef(tRef);
+        addTableCols(tableName, alias);
+      }
+    }
+
+    Object.defineProperty(sentinelRow, '__ambiguousCols', {
+      value: ambiguousCols,
+      enumerable: false,
+      configurable: true
+    });
+    return { ambiguousCols, sentinelRow };
+  }
+
+  tryValidateAmbiguousOnly(fn) {
+    try {
+      fn();
+    } catch (err) {
+      if (err instanceof OracleError && err.code === 'ORA-00918') {
+        throw err;
+      }
+    }
+  }
+
+  validateAmbiguousColumnsInSelect(sentinelRow, { selectExpressions, wherePart, groupByPart, havingPart, orderByPart }) {
+    if (wherePart) {
+      const resolvedWhere = this.resolveWhereSubqueries(wherePart);
+      this.tryValidateAmbiguousOnly(() => this.evaluateWhereCondition(sentinelRow, resolvedWhere));
+    }
+
+    if (groupByPart) {
+      const groupCols = this.splitCommaExpressions(groupByPart);
+      for (const gc of groupCols) {
+        this.tryValidateAmbiguousOnly(() => this.evaluateExpression(gc.trim(), sentinelRow));
+      }
+    }
+
+    for (const item of selectExpressions) {
+      if (item.isWildcard) continue;
+      if (item.isAggregate) {
+        this.tryValidateAmbiguousOnly(() => this.evaluateAggregateExpression(item.expr, [sentinelRow]));
+      } else {
+        this.tryValidateAmbiguousOnly(() => this.evaluateExpression(item.expr, sentinelRow));
+      }
+    }
+
+    if (havingPart) {
+      this.tryValidateAmbiguousOnly(() => this.evaluateHavingCondition([sentinelRow], {}, havingPart, [], sentinelRow));
+    }
+
+    if (orderByPart) {
+      const criteria = this.parseOrderByCriteria(orderByPart);
+      for (const crit of criteria) {
+        if (/^\d+$/.test(crit.expr)) continue;
+        const upperExpr = crit.expr.toUpperCase();
+        const matchesAlias = selectExpressions.some(e =>
+          !e.isWildcard && (e.alias.toUpperCase() === upperExpr || e.expr.toUpperCase() === upperExpr)
+        );
+        if (!matchesAlias) {
+          this.tryValidateAmbiguousOnly(() => this.evaluateExpression(crit.expr, sentinelRow));
+        }
+      }
+    }
   }
 
   resolveExplicitJoins(fromClause) {
@@ -3948,7 +4118,7 @@ export class OracleDatabase {
       let hasMatch = false;
       for (let j = 0; j < rightRows.length; j++) {
         const right = rightRows[j];
-        const merged = Object.assign({}, left, right);
+        const merged = this.mergeJoinedRows(left, right, joinCols);
 
         let matches = false;
         if (joinCols && joinCols.length > 0) {
@@ -3980,7 +4150,7 @@ export class OracleDatabase {
         if (rightRows.length > 0) {
           for (const k of Object.keys(rightRows[0])) nullRight[k] = null;
         }
-        output.push(Object.assign({}, nullRight, left));
+        output.push(this.mergeJoinedRows(left, nullRight, joinCols));
       }
     }
 
@@ -3991,7 +4161,7 @@ export class OracleDatabase {
           if (leftRows.length > 0) {
             for (const k of Object.keys(leftRows[0])) nullLeft[k] = null;
           }
-          output.push(Object.assign({}, nullLeft, rightRows[j]));
+          output.push(this.mergeJoinedRows(nullLeft, rightRows[j], joinCols));
         }
       }
     }
@@ -4417,6 +4587,9 @@ export class OracleDatabase {
           row[item.alias] = this.evaluateAggregateExpression(item.expr, group.rows);
         } else {
           const exprUpper = item.expr.toUpperCase();
+          if (!exprUpper.includes('.') && sampleRow && sampleRow.__ambiguousCols && sampleRow.__ambiguousCols.has(exprUpper)) {
+            throw new OracleError('ORA-00918', `"${exprUpper}": column ambiguously defined`);
+          }
           if (groupCols.length > 0) {
             if (!groupCols.includes(exprUpper) && !groupCols.some(g => g.endsWith('.' + exprUpper) || exprUpper.endsWith('.' + g))) {
               throw new OracleError('ORA-00979', 'not a GROUP BY expression');
@@ -5523,6 +5696,9 @@ export class OracleDatabase {
 
     // 9. Column resolution from row
     const colUpper = trimmed.toUpperCase();
+    if (!colUpper.includes('.') && row && row.__ambiguousCols && row.__ambiguousCols.has(colUpper)) {
+      throw new OracleError('ORA-00918', `"${colUpper}": column ambiguously defined`);
+    }
     const resolveColMeta = (val) => {
       if (typeof val === 'string' && /^\d{1,2}-[A-Za-z]{3}-\d{2,4}(?:\s+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?)?$/.test(val.trim())) {
         const parsedD = this.parseOracleDate(val);
@@ -5811,6 +5987,13 @@ export class OracleDatabase {
 
           // 4. Evaluate against combined row (source columns + projected aliases)
           const combinedRow = Object.assign({}, sourceRow, projectedRow);
+          if (sourceRow && sourceRow.__ambiguousCols) {
+            Object.defineProperty(combinedRow, '__ambiguousCols', {
+              value: sourceRow.__ambiguousCols,
+              enumerable: false,
+              configurable: true
+            });
+          }
           return this.evaluateExpression(crit.expr, combinedRow);
         };
 
