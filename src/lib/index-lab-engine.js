@@ -188,13 +188,13 @@ const ALL_LAST_ENTRIES = [];
 
 for (const pool of COMMUNITY_POOLS) {
   pool.firstNames.forEach((name, fIdx) => {
-    const entry = { name, lower: name.toLowerCase(), bucketIdx: pool.bucketIdx, fIdx };
-    FIRST_NAME_MAP.set(entry.lower, entry);
+    const entry = { name, bucketIdx: pool.bucketIdx, fIdx };
+    FIRST_NAME_MAP.set(name, entry);
     ALL_FIRST_ENTRIES.push(entry);
   });
   pool.lastNames.forEach((name, lIdx) => {
-    const entry = { name, lower: name.toLowerCase(), bucketIdx: pool.bucketIdx, lIdx };
-    LAST_NAME_MAP.set(entry.lower, entry);
+    const entry = { name, bucketIdx: pool.bucketIdx, lIdx };
+    LAST_NAME_MAP.set(name, entry);
     ALL_LAST_ENTRIES.push(entry);
   });
 }
@@ -582,15 +582,17 @@ export function evaluateLabWhere(ast, row) {
     return val >= ast.low && val <= ast.high;
   }
   if (ast.type === 'IN') {
-    return ast.values.some(v => String(v).toLowerCase() === String(val).toLowerCase());
+    return ast.values.some(v => (
+      typeof val === 'number' ? val === Number(v) : String(val) === String(v)
+    ));
   }
   if (ast.type === 'LIKE') {
     const escaped = ast.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.');
-    return new RegExp(`^${escaped}$`, 'i').test(String(val));
+    return new RegExp(`^${escaped}$`).test(String(val));
   }
   if (ast.type === 'CMP') {
-    const lhs = typeof val === 'number' ? val : String(val).toLowerCase();
-    const rhs = typeof val === 'number' ? Number(ast.value) : String(ast.value).toLowerCase();
+    const lhs = typeof val === 'number' ? val : String(val);
+    const rhs = typeof val === 'number' ? Number(ast.value) : String(ast.value);
     switch (ast.op) {
       case '=': return lhs === rhs;
       case '!=': return lhs !== rhs;
@@ -751,12 +753,12 @@ function resolveNameCandidateIds(lead, preds, isLast) {
   const out = [];
 
   if (lead.type === 'CMP' && lead.op === '=') {
-    const s = progressionForNameEntry(map.get(String(lead.value).toLowerCase()), isLast);
+    const s = progressionForNameEntry(map.get(String(lead.value)), isLast);
     if (!s) return out;
     if (!secondPred) return enumerateStrideIds(s.firstId, s.stride);
 
     // Composite lookup using bucket alignment + Chinese Remainder stride intersection
-    const s2 = progressionForNameEntry(otherMap.get(String(secondPred.value).toLowerCase()), !isLast);
+    const s2 = progressionForNameEntry(otherMap.get(String(secondPred.value)), !isLast);
     if (!s2 || s.bucketIdx !== s2.bucketIdx) return out;
     let id = s.firstId;
     let aligned = false;
@@ -774,21 +776,21 @@ function resolveNameCandidateIds(lead, preds, isLast) {
 
   if (lead.type === 'IN') {
     for (const v of lead.values) {
-      const s = progressionForNameEntry(map.get(String(v).toLowerCase()), isLast);
+      const s = progressionForNameEntry(map.get(String(v)), isLast);
       if (s) out.push(...enumerateStrideIds(s.firstId, s.stride));
     }
   } else if (lead.type === 'LIKE') {
-    const prefix = lead.pattern.split(/[%_]/)[0].toLowerCase();
+    const prefix = lead.pattern.split(/[%_]/)[0];
     for (const entry of entries) {
-      if (entry.lower.startsWith(prefix)) {
+      if (entry.name.startsWith(prefix)) {
         const s = progressionForNameEntry(entry, isLast);
         out.push(...enumerateStrideIds(s.firstId, s.stride));
       }
     }
   } else if (lead.type === 'CMP') {
-    const target = String(lead.value).toLowerCase();
+    const target = String(lead.value);
     for (const entry of entries) {
-      const nm = entry.lower;
+      const nm = entry.name;
       const match =
         (lead.op === '<' && nm < target) ||
         (lead.op === '<=' && nm <= target) ||

@@ -61,16 +61,17 @@
                     </td>
                   </tr>
                 {:else}
-                  {#each table.rows.slice(0, 100) as row}
+                  {#each table.rows.slice(0, 100) as row, rowIndex}
                     <tr>
-                      {#each (table.columns || []) as col}
+                      {#each (table.columns || []) as col, colIndex}
+                        {@const cellVal = (table.rowArrays && table.rowArrays[rowIndex]) ? table.rowArrays[rowIndex][colIndex] : row[col.name]}
                         <td>
-                          {#if row[col.name] === null || row[col.name] === undefined}
+                          {#if cellVal === null || cellVal === undefined}
                             <span class="null-pill">null</span>
-                          {:else if typeof row[col.name] === 'boolean'}
-                            {row[col.name] ? 1 : 0}
+                          {:else if typeof cellVal === 'boolean'}
+                            {cellVal ? 1 : 0}
                           {:else}
-                            {row[col.name]}
+                            {cellVal}
                           {/if}
                         </td>
                       {/each}

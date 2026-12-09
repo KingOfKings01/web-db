@@ -1,7 +1,5 @@
 <script>
   export let tree;
-  export let isSeek = false;
-  export let isRebalance = false;
 
   // Match 4 leaf centers in viewBox="0 0 600 62" for grid: 1fr 16px 1fr 16px 1fr 16px 1fr
   // Leaf width = (600 - 48) / 4 = 138; centers = 69, 223, 377, 531
@@ -26,7 +24,7 @@
 </script>
 
 <div class="bt-scroll">
-  <div class="bt-stage" class:seek={isSeek} class:rebalance={isRebalance}>
+  <div class="bt-stage">
     <div class="bt-root-row">
       <span class="bt-root-label">Root node</span>
       <div class="bt-root-box">
@@ -152,16 +150,6 @@
     stroke-linecap: round;
     stroke-linejoin: round;
     fill: none;
-  }
-
-  .bt-stage.seek .bt-line,
-  .bt-stage.seek .bt-head {
-    stroke: var(--lab-accent, #0d9488);
-  }
-
-  .bt-stage.rebalance .bt-line,
-  .bt-stage.rebalance .bt-head {
-    stroke: var(--warning-amber, #d97706);
   }
 
   .bt-leaves-grid {

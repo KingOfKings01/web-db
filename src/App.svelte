@@ -272,7 +272,8 @@ SELECT * FROM courses;`;
         isPk: false,
         nullable: true
       })),
-      rows: result.rows.map(row => ({ ...row }))
+      rows: result.rows.map(row => ({ ...row })),
+      rowArrays: result.rowArrays ? result.rowArrays.map(arr => [...arr]) : null
     }]);
     isCanvasOpen = true;
   }

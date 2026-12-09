@@ -109,16 +109,17 @@
                       </td>
                     </tr>
                   {:else}
-                    {#each res.rows as row}
+                    {#each res.rows as row, rowIndex}
                       <tr>
-                        {#each res.columns as col}
+                        {#each res.columns as col, colIndex}
+                          {@const cellVal = (res.rowArrays && res.rowArrays[rowIndex]) ? res.rowArrays[rowIndex][colIndex] : row[col]}
                           <td>
-                            {#if row[col] === null || row[col] === undefined}
+                            {#if cellVal === null || cellVal === undefined}
                               <span class="null-pill">(null)</span>
-                            {:else if typeof row[col] === 'boolean'}
-                              {row[col] ? 1 : 0}
+                            {:else if typeof cellVal === 'boolean'}
+                              {cellVal ? 1 : 0}
                             {:else}
-                              {row[col]}
+                              {cellVal}
                             {/if}
                           </td>
                         {/each}

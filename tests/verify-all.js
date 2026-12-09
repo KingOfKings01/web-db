@@ -1552,9 +1552,16 @@ assertTest("IndexLab: querying AGE misses #1 (FIRST_NAME) and uses #2 (AGE)",
 );
 
 const indexedRohan = resolveIndexedRowIds(planPrecedence, parseLabWhere("first_name = 'Rohan'"), labState);
+const indexedLowerRohan = resolveIndexedRowIds(planPrecedence, parseLabWhere("first_name = 'rohan'"), labState);
+const lowerState = createInitialLabState();
+lowerState.updates[5000001] = { FIRST_NAME: 'rohan' };
+const indexedUpdatedLowerRohan = resolveIndexedRowIds(planPrecedence, parseLabWhere("first_name = 'rohan'"), lowerState);
 const indexedPriya = resolveIndexedRowIds(planPrecedence, parseLabWhere("first_name = 'Priya'"), labState);
-assertTest("IndexLab: indexed lookup returns matching IDs and picks up modified delta row #5,000,001 for 'Priya'",
+assertTest("IndexLab: indexed lookup is case-sensitive ('rohan' does not match 'Rohan') and picks up exact case delta rows",
   indexedRohan.matchedIds.length > 90000 &&
+  indexedLowerRohan.matchedIds.length === 0 &&
+  indexedUpdatedLowerRohan.matchedIds.length === 1 &&
+  indexedUpdatedLowerRohan.matchedIds[0] === 5000001 &&
   indexedPriya.matchedIds.includes(5000001) &&
   !indexedRohan.matchedIds.includes(5000002)
 );
@@ -1663,6 +1670,43 @@ assertTest("JOIN ambiguity: qualified columns, USING, NATURAL JOIN, and unique O
   okUsing.type === 'SELECT' && okUsing.rows.length === 2 &&
   okNatural.type === 'SELECT' && okNatural.rows.length === 2 &&
   okOrderAlias.type === 'SELECT' && okOrderAlias.rows[0].CID === 102
+);
+
+const crossOnErr = db.executeScript(`
+  SELECT name, course_name
+  FROM Student S CROSS JOIN Course C
+  ON S.course_id = C.course_id;
+`)[0];
+const crossUsingErr = db.executeScript("SELECT name, course_name FROM Student S CROSS JOIN Course C USING (course_id);")[0];
+const natOnErr = db.executeScript("SELECT name, course_name FROM Student S NATURAL JOIN Course C ON S.course_id = C.course_id;")[0];
+const joinMissingOnErr = db.executeScript("SELECT name, course_name FROM Student S JOIN Course C;")[0];
+const crossOk = db.executeScript("SELECT S.name, C.course_name FROM Student S CROSS JOIN Course C;")[0];
+const crossWhereOk = db.executeScript("SELECT S.name, C.course_name FROM Student S CROSS JOIN Course C WHERE S.course_id = C.course_id;")[0];
+assertTest("CROSS JOIN and NATURAL JOIN reject ON/USING with ORA-03048, plain JOIN rejects missing ON/USING with ORA-00905, and valid CROSS JOIN succeeds",
+  crossOnErr.type === 'ERROR' && crossOnErr.error.code === 'ORA-03048' &&
+  crossOnErr.error.oracleMessage.includes("SQL reserved word 'ON' is not syntactically valid following '...Student S CROSS JOIN Course C'") &&
+  crossUsingErr.type === 'ERROR' && crossUsingErr.error.code === 'ORA-03048' &&
+  natOnErr.type === 'ERROR' && natOnErr.error.code === 'ORA-03048' &&
+  joinMissingOnErr.type === 'ERROR' && joinMissingOnErr.error.code === 'ORA-00905' &&
+  crossOk.type === 'SELECT' && crossOk.rows.length === 4 &&
+  crossWhereOk.type === 'SELECT' && crossWhereOk.rows.length === 2
+);
+
+const dupProj = db.executeScript("SELECT S.course_id, name, C.course_id, course_name FROM Student S, Course C;")[0];
+const dupStar = db.executeScript("SELECT * FROM Student S, Course C;")[0];
+const dupAliasStar = db.executeScript("SELECT S.*, C.* FROM Student S, Course C;")[0];
+const dupDistinct = db.executeScript("SELECT DISTINCT S.course_id, C.course_id FROM Student S, Course C;")[0];
+const dupPosOrder = db.executeScript("SELECT S.course_id, name, C.course_id, course_name FROM Student S, Course C ORDER BY 3 DESC, 1 ASC;")[0];
+const dupAmbigOrder = db.executeScript("SELECT S.course_id, C.course_id FROM Student S, Course C ORDER BY course_id;")[0];
+assertTest("Duplicate SELECT column names preserve both columns and values in columns/rowArrays, *, S.*, DISTINCT, and ORDER BY",
+  dupProj.columns.join(',') === 'COURSE_ID,NAME,COURSE_ID,COURSE_NAME' &&
+  dupProj.rowArrays.length === 4 &&
+  dupProj.rowArrays.some(r => r[0] === 101 && r[1] === 'Aarav' && r[2] === 102 && r[3] === 'PL/SQL') &&
+  dupStar.columns.join(',') === 'ID,NAME,COURSE_ID,COURSE_ID,COURSE_NAME' &&
+  dupAliasStar.columns.join(',') === 'ID,NAME,COURSE_ID,COURSE_ID,COURSE_NAME' &&
+  dupDistinct.rowArrays.length === 4 &&
+  dupPosOrder.rowArrays[0][0] === 101 && dupPosOrder.rowArrays[0][2] === 102 &&
+  dupAmbigOrder.type === 'ERROR' && dupAmbigOrder.error.code === 'ORA-00960'
 );
 
 db.executeScript("DROP TABLE Student; DROP TABLE Course;");

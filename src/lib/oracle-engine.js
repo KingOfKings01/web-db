@@ -3304,8 +3304,11 @@ export class OracleDatabase {
     if (/^(?:SELECT|WITH)\b/i.test(rest)) {
       const selectRes = this.execSelect(rest);
       const pendingRows = [];
-      for (const srcRow of selectRes.rows) {
-        const directVals = selectRes.columns.map(c => srcRow[c]);
+      for (let rowIdx = 0; rowIdx < selectRes.rows.length; rowIdx++) {
+        const srcRow = selectRes.rows[rowIdx];
+        const directVals = (selectRes.rowArrays && selectRes.rowArrays[rowIdx])
+          ? [...selectRes.rowArrays[rowIdx]]
+          : selectRes.columns.map(c => srcRow[c]);
         const newRow = this.buildValidatedInsertRow(
           table,
           tableName,
@@ -3631,29 +3634,37 @@ export class OracleDatabase {
         throw new OracleError('ORA-01789', 'query block has incorrect number of result columns');
       }
 
-      let combinedRows = [];
+      const toPairs = (res) => res.rows.map((row, idx) => ({
+        row,
+        values: (res.rowArrays && res.rowArrays[idx]) ? res.rowArrays[idx] : res.columns.map(c => row[c])
+      }));
+      const leftPairs = toPairs(leftRes);
+      const rightPairs = toPairs(rightRes);
+
+      let combinedPairs = [];
       if (op === 'UNION ALL') {
-        combinedRows = [...leftRes.rows, ...rightRes.rows];
+        combinedPairs = [...leftPairs, ...rightPairs];
       } else if (op === 'UNION') {
         const map = new Map();
-        for (const r of [...leftRes.rows, ...rightRes.rows]) {
-          const key = JSON.stringify(r);
-          if (!map.has(key)) map.set(key, r);
+        for (const pair of [...leftPairs, ...rightPairs]) {
+          const key = JSON.stringify(pair.values);
+          if (!map.has(key)) map.set(key, pair);
         }
-        combinedRows = Array.from(map.values());
+        combinedPairs = Array.from(map.values());
       } else if (op === 'INTERSECT') {
-        const rightKeys = new Set(rightRes.rows.map(r => JSON.stringify(r)));
-        combinedRows = leftRes.rows.filter(r => rightKeys.has(JSON.stringify(r)));
+        const rightKeys = new Set(rightPairs.map(p => JSON.stringify(p.values)));
+        combinedPairs = leftPairs.filter(p => rightKeys.has(JSON.stringify(p.values)));
       } else if (op === 'MINUS') {
-        const rightKeys = new Set(rightRes.rows.map(r => JSON.stringify(r)));
-        combinedRows = leftRes.rows.filter(r => !rightKeys.has(JSON.stringify(r)));
+        const rightKeys = new Set(rightPairs.map(p => JSON.stringify(p.values)));
+        combinedPairs = leftPairs.filter(p => !rightKeys.has(JSON.stringify(p.values)));
       }
 
       return {
         type: 'SELECT',
         command: sql,
         columns: leftRes.columns,
-        rows: combinedRows,
+        rows: combinedPairs.map(p => p.row),
+        rowArrays: combinedPairs.map(p => p.values),
         executionTimeMs: Math.round((performance.now() - startTime) * 100) / 100
       };
     }
@@ -3776,8 +3787,9 @@ export class OracleDatabase {
     }
 
     let dataset = isFromLess ? [{ __FROM_LESS__: true }] : this.resolveFromClause(fromPart);
+    let schemaInfo = null;
     if (!isFromLess) {
-      const schemaInfo = this.getFromSchemaInfo(fromPart);
+      schemaInfo = this.getFromSchemaInfo(fromPart);
       if (schemaInfo.ambiguousCols.size > 0) {
         this.validateAmbiguousColumnsInSelect(schemaInfo.sentinelRow, {
           selectExpressions,
@@ -3788,6 +3800,7 @@ export class OracleDatabase {
         });
       }
     }
+    const schemaColumns = schemaInfo?.orderedColumns || null;
 
     if (wherePart) {
       const resolvedWhere = this.resolveWhereSubqueries(wherePart);
@@ -3795,59 +3808,45 @@ export class OracleDatabase {
     }
 
     const hasAggregates = selectExpressions.some(e => e.isAggregate);
+    let workingItems = [];
 
     if (groupByPart || hasAggregates || havingPart) {
-      let workingItems = this.processGroupByWorkingItems(dataset, selectExpressions, groupByPart, havingPart);
+      workingItems = this.processGroupByWorkingItems(dataset, selectExpressions, groupByPart, havingPart, schemaColumns);
 
       if (orderByPart) {
         workingItems = this.processOrderByGroupedWorkingItems(workingItems, orderByPart, selectExpressions, isDistinct, groupByPart);
       }
-
-      dataset = workingItems.map(item => item.projectedRow);
-
-      if (isDistinct) {
-        const seen = new Set();
-        dataset = dataset.filter(row => {
-          const key = JSON.stringify(row);
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-      }
     } else {
-      let workingItems = dataset.map(sourceRow => {
-        const projectedRow = this.projectSingleRow(sourceRow, selectExpressions);
-        return { sourceRow, projectedRow };
+      workingItems = dataset.map(sourceRow => {
+        const proj = this.projectRowDetailed(sourceRow, selectExpressions, schemaColumns);
+        return { sourceRow, projectedRow: proj.projectedRow, projectedHeaders: proj.headers, projectedValues: proj.values };
       });
 
       if (orderByPart) {
         workingItems = this.processOrderByWorkingItems(workingItems, orderByPart, selectExpressions, isDistinct);
       }
+    }
 
-      dataset = workingItems.map(item => item.projectedRow);
-
-      if (isDistinct) {
-        const seen = new Set();
-        dataset = dataset.filter(row => {
-          const key = JSON.stringify(row);
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-      }
+    if (isDistinct) {
+      const seen = new Set();
+      workingItems = workingItems.filter(item => {
+        const key = JSON.stringify(item.projectedValues);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
     }
 
     const limit = fetchFirst || rownumLimit;
     if (limit !== null && limit >= 0) {
-      dataset = dataset.slice(0, limit);
+      workingItems = workingItems.slice(0, limit);
     }
 
-    let finalColumns = [];
-    if (dataset.length > 0) {
-      finalColumns = Object.keys(dataset[0]);
-    } else {
-      finalColumns = selectExpressions.map(e => e.alias);
-    }
+    const finalRows = workingItems.map(item => item.projectedRow);
+    const finalRowArrays = workingItems.map(item => item.projectedValues);
+    const finalColumns = workingItems.length > 0
+      ? workingItems[0].projectedHeaders
+      : this.expandExpectedHeaders(selectExpressions, schemaColumns);
 
     const executionTime = Math.round((performance.now() - startTime) * 100) / 100;
 
@@ -3855,7 +3854,8 @@ export class OracleDatabase {
       type: 'SELECT',
       command: sql,
       columns: finalColumns,
-      rows: dataset,
+      rows: finalRows,
+      rowArrays: finalRowArrays,
       executionTimeMs: executionTime
     };
   }
@@ -3878,8 +3878,46 @@ export class OracleDatabase {
     return [];
   }
 
+  getExplicitJoinRegex() {
+    return /\s+(NATURAL\s+(?:(?:INNER|LEFT(?:\s+OUTER)?|RIGHT(?:\s+OUTER)?|FULL(?:\s+OUTER)?)\s+)?JOIN|INNER\s+JOIN|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN)\s+/i;
+  }
+
+  parseExplicitJoinStep(joinTypeRaw, targetStr, precedingSql = '') {
+    const joinType = joinTypeRaw.toUpperCase().replace(/\s+/g, ' ');
+    let tablePart = targetStr;
+    let onCondition = null;
+    let joinCols = null;
+
+    const usingMatch = targetStr.match(/\bUSING\s*\(([\s\S]+?)\)/i);
+    const onIdx = targetStr.search(/\bON\b/i);
+
+    if (usingMatch) {
+      tablePart = targetStr.substring(0, usingMatch.index).trim();
+      joinCols = usingMatch[1].split(',').map(c => c.trim().toUpperCase());
+    } else if (onIdx !== -1) {
+      tablePart = targetStr.substring(0, onIdx).trim();
+      onCondition = targetStr.substring(onIdx + 2).trim();
+    }
+
+    if ((joinType === 'CROSS JOIN' || joinType.startsWith('NATURAL')) && (usingMatch || onIdx !== -1)) {
+      const badKw = usingMatch ? 'USING' : 'ON';
+      const fullPrefix = `${precedingSql} ${tablePart}`.replace(/\s+/g, ' ').trim();
+      const snippet = fullPrefix.length > 48 ? fullPrefix.slice(-48) : fullPrefix;
+      throw new OracleError(
+        'ORA-03048',
+        `SQL reserved word '${badKw}' is not syntactically valid following '...${snippet}'`
+      );
+    }
+
+    if (joinType !== 'CROSS JOIN' && !joinType.startsWith('NATURAL') && !usingMatch && onIdx === -1) {
+      throw new OracleError('ORA-00905', 'missing keyword');
+    }
+
+    return { joinType, tablePart, onCondition, joinCols, hasOn: onIdx !== -1 };
+  }
+
   resolveFromClause(fromClause) {
-    const joinRegex = /\s+(NATURAL\s+(?:(?:INNER|LEFT(?:\s+OUTER)?|RIGHT(?:\s+OUTER)?|FULL(?:\s+OUTER)?)\s+)?JOIN|INNER\s+JOIN|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN)\s+/i;
+    const joinRegex = this.getExplicitJoinRegex();
 
     if (joinRegex.test(fromClause)) {
       return this.resolveExplicitJoins(fromClause);
@@ -3938,10 +3976,11 @@ export class OracleDatabase {
   }
 
   getFromSchemaInfo(fromClause) {
-    const joinRegex = /\s+(NATURAL\s+(?:(?:INNER|LEFT(?:\s+OUTER)?|RIGHT(?:\s+OUTER)?|FULL(?:\s+OUTER)?)\s+)?JOIN|INNER\s+JOIN|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN)\s+/i;
+    const joinRegex = this.getExplicitJoinRegex();
     const seenCols = new Set();
     const ambiguousCols = new Set();
     const sentinelRow = {};
+    const orderedColumns = [];
 
     const addTableCols = (tableName, alias, coalesceSet = null) => {
       const cols = this.getTableColumnNames(tableName);
@@ -3949,12 +3988,20 @@ export class OracleDatabase {
       const tbl = tableName.toUpperCase();
       for (const c of cols) {
         const colUpper = c.toUpperCase();
+        const isCoalesced = Boolean(coalesceSet && coalesceSet.has(colUpper) && seenCols.has(colUpper));
         if (seenCols.has(colUpper)) {
           if (!coalesceSet || !coalesceSet.has(colUpper)) {
             ambiguousCols.add(colUpper);
           }
         } else {
           seenCols.add(colUpper);
+        }
+        if (!isCoalesced) {
+          orderedColumns.push({
+            header: colUpper,
+            prefixes: pfx === tbl ? [pfx] : [pfx, tbl],
+            lookupKey: `${pfx}.${colUpper}`
+          });
         }
         sentinelRow[colUpper] = null;
         sentinelRow[`${pfx}.${colUpper}`] = null;
@@ -3968,35 +4015,24 @@ export class OracleDatabase {
       addTableCols(first.tableName, first.alias);
 
       for (let i = 1; i < parts.length; i += 2) {
-        const joinType = parts[i].toUpperCase().replace(/\s+/g, ' ');
-        const targetStr = parts[i + 1].trim();
-        let tablePart = targetStr;
-        let joinCols = null;
+        const precedingSql = parts.slice(0, i + 1).join(' ');
+        const step = this.parseExplicitJoinStep(parts[i], parts[i + 1].trim(), precedingSql);
+        let joinCols = step.joinCols;
 
-        const usingMatch = targetStr.match(/\bUSING\s*\(([\s\S]+?)\)/i);
-        const onIdx = targetStr.search(/\bON\b/i);
-        if (usingMatch) {
-          tablePart = targetStr.substring(0, usingMatch.index).trim();
-          joinCols = usingMatch[1].split(',').map(c => c.trim().toUpperCase());
-        } else if (onIdx !== -1) {
-          tablePart = targetStr.substring(0, onIdx).trim();
-        }
-
-        const target = this.parseTableRef(tablePart);
-        if (joinType.startsWith('NATURAL')) {
+        const target = this.parseTableRef(step.tablePart);
+        if (step.joinType.startsWith('NATURAL')) {
           const rightCols = this.getTableColumnNames(target.tableName);
           joinCols = rightCols.filter(c => seenCols.has(c.toUpperCase())).map(c => c.toUpperCase());
         }
         addTableCols(target.tableName, target.alias, joinCols ? new Set(joinCols) : null);
 
-        if (onIdx !== -1 && ambiguousCols.size > 0) {
-          const onCondition = targetStr.substring(onIdx + 2).trim();
+        if (step.hasOn && ambiguousCols.size > 0) {
           Object.defineProperty(sentinelRow, '__ambiguousCols', {
             value: new Set(ambiguousCols),
             enumerable: false,
             configurable: true
           });
-          this.tryValidateAmbiguousOnly(() => this.evaluateWhereCondition(sentinelRow, onCondition));
+          this.tryValidateAmbiguousOnly(() => this.evaluateWhereCondition(sentinelRow, step.onCondition));
         }
       }
     } else {
@@ -4012,7 +4048,7 @@ export class OracleDatabase {
       enumerable: false,
       configurable: true
     });
-    return { ambiguousCols, sentinelRow };
+    return { ambiguousCols, sentinelRow, orderedColumns };
   }
 
   tryValidateAmbiguousOnly(fn) {
@@ -4067,34 +4103,20 @@ export class OracleDatabase {
   }
 
   resolveExplicitJoins(fromClause) {
-    const parts = fromClause.split(/\s+(NATURAL\s+(?:(?:INNER|LEFT(?:\s+OUTER)?|RIGHT(?:\s+OUTER)?|FULL(?:\s+OUTER)?)\s+)?JOIN|INNER\s+JOIN|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN)\s+/i);
-    
+    const parts = fromClause.split(this.getExplicitJoinRegex());
+
     const firstTable = this.parseTableRef(parts[0].trim());
     let result = this.getTableRowsExpanded(firstTable.tableName, firstTable.alias);
 
     for (let i = 1; i < parts.length; i += 2) {
-      const joinType = parts[i].toUpperCase().replace(/\s+/g, ' ');
-      const targetStr = parts[i + 1].trim();
+      const precedingSql = parts.slice(0, i + 1).join(' ');
+      const step = this.parseExplicitJoinStep(parts[i], parts[i + 1].trim(), precedingSql);
+      let joinCols = step.joinCols;
 
-      let tablePart = targetStr;
-      let onCondition = null;
-      let joinCols = null;
-
-      const usingMatch = targetStr.match(/\bUSING\s*\(([\s\S]+?)\)/i);
-      const onIdx = targetStr.search(/\bON\b/i);
-
-      if (usingMatch) {
-        tablePart = targetStr.substring(0, usingMatch.index).trim();
-        joinCols = usingMatch[1].split(',').map(c => c.trim().toUpperCase());
-      } else if (onIdx !== -1) {
-        tablePart = targetStr.substring(0, onIdx).trim();
-        onCondition = targetStr.substring(onIdx + 2).trim();
-      }
-
-      const targetTable = this.parseTableRef(tablePart);
+      const targetTable = this.parseTableRef(step.tablePart);
       const targetRows = this.getTableRowsExpanded(targetTable.tableName, targetTable.alias);
 
-      if (joinType.startsWith('NATURAL')) {
+      if (step.joinType.startsWith('NATURAL')) {
         const rightCols = this.getTableColumnNames(targetTable.tableName);
         const leftCols = result.length > 0
           ? Object.keys(result[0]).filter(k => !k.includes('.')).map(k => k.toUpperCase())
@@ -4104,7 +4126,7 @@ export class OracleDatabase {
         joinCols = commonCols;
       }
 
-      result = this.performJoin(result, targetRows, joinType, onCondition, targetTable, joinCols);
+      result = this.performJoin(result, targetRows, step.joinType, step.onCondition, targetTable, joinCols);
     }
 
     return result;
@@ -4516,43 +4538,95 @@ export class OracleDatabase {
     return parsed;
   }
 
-  projectSingleRow(row, selectExpressions) {
-    if (selectExpressions.length === 1 && selectExpressions[0].isWildcard && selectExpressions[0].expr === '*') {
-      const clean = {};
-      for (const [k, v] of Object.entries(row)) {
-        if (!k.includes('.')) {
-          clean[k] = v;
-        }
-      }
-      return clean;
-    }
-
-    const projected = {};
+  expandExpectedHeaders(selectExpressions, schemaColumns = null) {
+    const headers = [];
     for (const item of selectExpressions) {
       if (item.isWildcard) {
-        const pfx = item.expr.slice(0, -2).toUpperCase();
-        for (const [k, v] of Object.entries(row)) {
-          if (k.startsWith(pfx + '.')) {
-            const cleanKey = k.substring(pfx.length + 1);
-            projected[cleanKey] = v;
+        if (item.expr === '*' && schemaColumns && schemaColumns.length > 0) {
+          for (const sc of schemaColumns) headers.push(sc.header);
+        } else if (item.expr !== '*' && schemaColumns) {
+          const pfx = item.expr.slice(0, -2).toUpperCase();
+          for (const sc of schemaColumns) {
+            if (sc.prefixes.includes(pfx)) headers.push(sc.header);
           }
         }
       } else {
-        projected[item.alias] = this.evaluateExpression(item.expr, row);
+        headers.push(item.alias);
       }
     }
-    return projected;
+    return headers.length > 0 ? headers : selectExpressions.map(e => e.alias);
   }
 
-  projectColumns(dataset, selectExpressions) {
-    return dataset.map(row => this.projectSingleRow(row, selectExpressions));
+  projectRowDetailed(row, selectExpressions, schemaColumns = null) {
+    const projectedRow = {};
+    const headers = [];
+    const values = [];
+
+    for (const item of selectExpressions) {
+      if (item.isWildcard) {
+        if (item.expr === '*') {
+          if (schemaColumns && schemaColumns.length > 0) {
+            for (const sc of schemaColumns) {
+              const val = row[sc.lookupKey] !== undefined ? row[sc.lookupKey] : row[sc.header];
+              headers.push(sc.header);
+              values.push(val);
+              projectedRow[sc.header] = val;
+            }
+          } else {
+            for (const [k, v] of Object.entries(row)) {
+              if (!k.includes('.')) {
+                headers.push(k);
+                values.push(v);
+                projectedRow[k] = v;
+              }
+            }
+          }
+        } else {
+          const pfx = item.expr.slice(0, -2).toUpperCase();
+          const matchingSchema = schemaColumns ? schemaColumns.filter(sc => sc.prefixes.includes(pfx)) : [];
+          if (matchingSchema.length > 0) {
+            for (const sc of matchingSchema) {
+              const directKey = `${pfx}.${sc.header}`;
+              const val = row[directKey] !== undefined ? row[directKey] : row[sc.lookupKey];
+              headers.push(sc.header);
+              values.push(val);
+              projectedRow[sc.header] = val;
+            }
+          } else {
+            for (const [k, v] of Object.entries(row)) {
+              if (k.startsWith(pfx + '.')) {
+                const cleanKey = k.substring(pfx.length + 1);
+                headers.push(cleanKey);
+                values.push(v);
+                projectedRow[cleanKey] = v;
+              }
+            }
+          }
+        }
+      } else {
+        const val = this.evaluateExpression(item.expr, row);
+        headers.push(item.alias);
+        values.push(val);
+        projectedRow[item.alias] = val;
+      }
+    }
+
+    return { projectedRow, headers, values };
   }
 
-  processGroupBy(dataset, selectExpressions, groupByPart, havingPart) {
-    return this.processGroupByWorkingItems(dataset, selectExpressions, groupByPart, havingPart).map(item => item.projectedRow);
+  projectSingleRow(row, selectExpressions, schemaColumns = null) {
+    return this.projectRowDetailed(row, selectExpressions, schemaColumns).projectedRow;
   }
 
-  processGroupByWorkingItems(dataset, selectExpressions, groupByPart, havingPart) {
+  projectColumns(dataset, selectExpressions, schemaColumns = null) {
+    return dataset.map(row => this.projectSingleRow(row, selectExpressions, schemaColumns));
+  }
+
+  processGroupBy(dataset, selectExpressions, groupByPart, havingPart, schemaColumns = null) {
+    return this.processGroupByWorkingItems(dataset, selectExpressions, groupByPart, havingPart, schemaColumns).map(item => item.projectedRow);
+  }
+
+  processGroupByWorkingItems(dataset, selectExpressions, groupByPart, havingPart, schemaColumns = null) {
     const groupCols = groupByPart
       ? this.splitCommaExpressions(groupByPart).map(c => c.trim().toUpperCase())
       : [];
@@ -4579,12 +4653,15 @@ export class OracleDatabase {
 
     for (const group of groups.values()) {
       const row = {};
+      const projectedHeaders = [];
+      const projectedValues = [];
       const sampleRow = group.rows[0] || {};
       group.sampleRow = sampleRow;
 
       for (const item of selectExpressions) {
+        let val;
         if (item.isAggregate) {
-          row[item.alias] = this.evaluateAggregateExpression(item.expr, group.rows);
+          val = this.evaluateAggregateExpression(item.expr, group.rows);
         } else {
           const exprUpper = item.expr.toUpperCase();
           if (!exprUpper.includes('.') && sampleRow && sampleRow.__ambiguousCols && sampleRow.__ambiguousCols.has(exprUpper)) {
@@ -4601,8 +4678,11 @@ export class OracleDatabase {
               throw new OracleError('ORA-00937', 'not a single-group group function');
             }
           }
-          row[item.alias] = this.evaluateExpression(item.expr, sampleRow);
+          val = this.evaluateExpression(item.expr, sampleRow);
         }
+        row[item.alias] = val;
+        projectedHeaders.push(item.alias);
+        projectedValues.push(val);
       }
 
       if (havingPart) {
@@ -4610,7 +4690,7 @@ export class OracleDatabase {
         if (!passesHaving) continue;
       }
 
-      workingItems.push({ group, projectedRow: row });
+      workingItems.push({ group, projectedRow: row, projectedHeaders, projectedValues });
     }
 
     return workingItems;
@@ -5960,14 +6040,28 @@ export class OracleDatabase {
           // 1. Positional column index (1, 2, 3...)
           if (/^\d+$/.test(crit.expr)) {
             const pos = parseInt(crit.expr, 10);
-            if (pos < 1 || pos > selectExpressions.length) {
+            const colTotal = item.projectedValues ? item.projectedValues.length : selectExpressions.length;
+            if (pos < 1 || pos > colTotal) {
               throw new OracleError('ORA-01785', 'ORDER BY item must be the number of a SELECT-list expression');
+            }
+            if (item.projectedValues) {
+              return item.projectedValues[pos - 1];
             }
             const targetAlias = selectExpressions[pos - 1].alias;
             return projectedRow[targetAlias];
           }
 
           const upperExpr = crit.expr.toUpperCase();
+
+          // Detect ambiguous SELECT-list alias/column reference in ORDER BY (e.g. SELECT S.course_id, C.course_id ... ORDER BY course_id)
+          if (!upperExpr.includes('.') && item.projectedHeaders && item.projectedHeaders.filter(h => h.toUpperCase() === upperExpr).length > 1) {
+            throw new OracleError('ORA-00960', 'ambiguous column naming in select list');
+          }
+
+          const matchedExprIdx = selectExpressions.findIndex(e => !e.isWildcard && e.expr.toUpperCase() === upperExpr);
+          if (matchedExprIdx !== -1 && item.projectedValues && !selectExpressions.some(e => e.isWildcard)) {
+            return item.projectedValues[matchedExprIdx];
+          }
 
           // 2. Check if matches projected alias or expression in SELECT list
           if (projectedRow[crit.expr] !== undefined) return projectedRow[crit.expr];
@@ -6076,13 +6170,20 @@ export class OracleDatabase {
     // 1. Positional column index (1, 2, 3...)
     if (/^\d+$/.test(expr) && selectExpressions && selectExpressions.length > 0) {
       const pos = parseInt(expr, 10);
-      if (pos >= 1 && pos <= selectExpressions.length) {
+      const colTotal = item.projectedValues ? item.projectedValues.length : selectExpressions.length;
+      if (pos >= 1 && pos <= colTotal) {
+        if (item.projectedValues) {
+          return item.projectedValues[pos - 1];
+        }
         const targetAlias = selectExpressions[pos - 1].alias;
         return item.projectedRow[targetAlias];
       }
     }
 
     const upper = expr.toUpperCase();
+    if (!upper.includes('.') && item.projectedHeaders && item.projectedHeaders.filter(h => h.toUpperCase() === upper).length > 1) {
+      throw new OracleError('ORA-00960', 'ambiguous column naming in select list');
+    }
 
     // 2. Check if matches projected alias or expression in SELECT list
     if (item.projectedRow[expr] !== undefined) return item.projectedRow[expr];

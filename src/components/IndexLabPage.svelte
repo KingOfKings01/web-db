@@ -33,7 +33,7 @@
   let lastResult = null;
   let allResults = [];
   let lastError = "";
-  let inspectedIndexName = null;
+  let expandedIndexName = null;
 
   // Regular Studio 3-Pane Frame State
   let isLeftCollapsed = false;
@@ -41,7 +41,6 @@
   let isOutputCollapsed = false;
   let leftSidebarWidth = 340;
   let rightSidebarWidth = 320;
-  let isBTreeExpanded = false;
   let editorHeight = null;
   let appBodyEl;
   let mainWorkspaceEl;
@@ -110,11 +109,9 @@
   $: effectiveRows = getEffectiveLabRowCount(labState);
   $: deltaCount = Object.keys(labState.updates).length + labState.deletes.length + labState.inserts.length;
 
-  $: activeIndexObj =
-    labState.indexes.find((i) => i.name === inspectedIndexName) ||
-    labState.indexes.find((i) => i.name === lastResult?.activeIndexName) ||
-    labState.indexes[0] ||
-    null;
+  $: expandedIndexObj = expandedIndexName
+    ? labState.indexes.find((i) => i.name === expandedIndexName) || null
+    : null;
 
   function refreshBrowseChunk(pageNum = browsePage) {
     const res = fetchLabPage({
@@ -194,10 +191,6 @@
 
         recordLabHistory(lastSubmittedSql || lastResult?.command || sqlInput, false, statusLabel);
 
-        if (msg.activeIndexName) {
-          inspectedIndexName = msg.activeIndexName;
-        }
-
         refreshBrowseChunk(browsePage);
       }
     };
@@ -229,10 +222,9 @@
     }
   });
 
-  function runSql(customSql = null) {
-    const query = (customSql ?? sqlInput).trim();
+  function runSql(sqlToExecute = null) {
+    const query = String(sqlToExecute ?? sqlInput).trim();
     if (!query || isRunning) return;
-    if (customSql !== null) sqlInput = customSql;
     lastSubmittedSql = query;
 
     lastError = '';
@@ -315,7 +307,7 @@
     lastResult = null;
     allResults = [];
     lastError = "";
-    inspectedIndexName = null;
+    expandedIndexName = null;
     statusLabel = 'Ready';
     refreshBrowseChunk(1);
   }
@@ -451,50 +443,39 @@
     <aside class="sidebar sidebar-left" class:collapsed={isLeftCollapsed} style="width: {isLeftCollapsed ? 0 : leftSidebarWidth}px;">
       <div class="sidebar-header">
         <div class="sidebar-title">
-          <span>B+ Tree</span>
+          <span>B+ Tree{labState.indexes.length > 0 ? ` (${labState.indexes.length})` : ''}</span>
         </div>
         <button class="btn-sidebar-toggle" on:click={() => isLeftCollapsed = true} title="Collapse Sidebar">‹</button>
       </div>
 
       <div class="lab-sidebar-scroll">
-        {#if !activeIndexObj?.treeSummary}
+        {#if labState.indexes.length === 0}
           <div class="lab-empty-card">
             <strong>No B+ Tree Active</strong>
             <p>Full Table Scan runs across 100M rows until you run <code>CREATE INDEX</code>.</p>
           </div>
         {:else}
-          {@const tree = activeIndexObj.treeSummary}
-          {@const isSeek =
-            lastResult?.usedIndex &&
-            lastResult?.activeIndexName === activeIndexObj.name}
-          {@const isRebalance =
-            lastResult?.indexedAtWriteTime && lastResult?.kind === "DML"}
-          {@const missTrace = !isSeek && !isRebalance
-            ? lastResult?.precedenceTrace?.find(t => t.indexName === activeIndexObj.name && t.status === 'MISS')
-            : null}
+          {#each labState.indexes as idxObj, i (idxObj.name)}
+            {#if idxObj.treeSummary}
+              {@const tree = idxObj.treeSummary}
 
-          <div class="btree-card" class:seek={isSeek} class:rebalance={isRebalance} class:miss={!!missTrace}>
-            <div class="btree-head">
-              <div class="btree-head-top">
-                <strong>{activeIndexObj.name}</strong>
-                <button
-                  class="btn btn-secondary btn-xs"
-                  on:click={() => (isBTreeExpanded = true)}
-                  title="Expand B+ Tree view"
-                >⤢ Expand</button>
+              <div class="btree-card">
+                <div class="btree-head">
+                  <div class="btree-head-top">
+                    <strong><span class="bt-order">#{idxObj.createdOrder || i + 1}</span> {idxObj.name}</strong>
+                    <button
+                      class="btn btn-secondary btn-xs"
+                      on:click={() => (expandedIndexName = idxObj.name)}
+                      title="Expand B+ Tree view"
+                    >⤢ Expand</button>
+                  </div>
+                  <small>ON PERSON ({tree.columns.join(', ')})</small>
+                </div>
+
+                <BTreeDiagram {tree} />
               </div>
-              <small>ON PERSON ({tree.columns.join(', ')})</small>
-            </div>
-            {#if isSeek}
-              <div class="btree-banner seek">Index Seek: Root → Leaf</div>
-            {:else if isRebalance}
-              <div class="btree-banner rebalance">Rebalancing Leaves (Write Overhead)</div>
-            {:else if missTrace}
-              <div class="btree-banner miss">Index Miss: {missTrace.reason}</div>
             {/if}
-
-            <BTreeDiagram {tree} {isSeek} {isRebalance} />
-          </div>
+          {/each}
         {/if}
       </div>
     </aside>
@@ -560,11 +541,6 @@
             <div class="toolbar-left">
               <span class="section-heading">Query Output</span>
               <span class="query-meta-badge">{statusLabel}</span>
-              {#if lastResult}
-                <span class="lab-path-badge" class:fast={lastResult.usedIndex} class:slow={!lastResult.usedIndex && lastResult.accessType?.includes('FULL') || lastResult.indexedAtWriteTime}>
-                  {lastResult.accessType} • Examined: {formatInt(lastResult.rowsExamined ?? 1)} • {formatDuration(lastResult.elapsedMs)}
-                </span>
-              {/if}
             </div>
             <div class="toolbar-right">
               {#if allResults.length > 1}
@@ -596,23 +572,19 @@
             {/if}
 
             {#if lastResult}
-              {#if lastResult.precedenceTrace?.length > 0}
-                <div class="lab-trace-bar">
-                  <strong>Index Precedence:</strong>
-                  {#each lastResult.precedenceTrace as s}
-                    <span class="lab-trace-chip {s.status.toLowerCase()}">#{s.order} {s.indexName} ({s.status})</span>
-                  {/each}
-                </div>
+              {#if lastResult.message}
+                <div class="dml-feedback-box">{lastResult.message}</div>
               {/if}
 
               {#if lastResult.maintenanceLog?.length > 0}
-                <div class="lab-trace-bar warn">
-                  <strong>Index Maintenance:</strong> {lastResult.maintenanceLog.join(' • ')}
+                <div class="lab-btree-log">
+                  <div class="lab-btree-log-title">B+ Tree Updates ({lastResult.maintenanceLog.length})</div>
+                  <ul>
+                    {#each lastResult.maintenanceLog as entry}
+                      <li>{entry}</li>
+                    {/each}
+                  </ul>
                 </div>
-              {/if}
-
-              {#if lastResult.message}
-                <div class="lab-dml-banner">{lastResult.message}</div>
               {/if}
 
               {#if lastResult.kind === "SELECT" || lastResult.kind === "DESCRIBE"}
@@ -630,14 +602,9 @@
                         <tr><td colspan={lastResult.columns.length} class="lab-empty-td">0 rows selected.</td></tr>
                       {:else}
                         {#each lastResult.rows as row}
-                          <tr class:lab-delta-row={row._modified}>
+                          <tr>
                             {#each lastResult.columns as col}
-                              <td>
-                                {row[col]}
-                                {#if col === "PERSON_ID" && row._modified}
-                                  <span class="lab-delta-pill">DELTA</span>
-                                {/if}
-                              </td>
+                              <td>{row[col]}</td>
                             {/each}
                           </tr>
                         {/each}
@@ -739,8 +706,8 @@
                 </thead>
                 <tbody>
                   {#each browseData.rows as row}
-                    <tr class:lab-delta-row={row._modified}>
-                      <td>{row.PERSON_ID}{#if row._modified}<span class="lab-delta-pill">Δ</span>{/if}</td>
+                    <tr>
+                      <td>{row.PERSON_ID}</td>
                       <td>{row.FIRST_NAME}</td>
                       <td>{row.LAST_NAME}</td>
                       <td>{row.AGE}</td>
@@ -772,22 +739,20 @@
     </aside>
   </main>
 
-  {#if isBTreeExpanded && activeIndexObj?.treeSummary}
-    {@const modalTree = activeIndexObj.treeSummary}
-    {@const modalSeek = lastResult?.usedIndex && lastResult?.activeIndexName === activeIndexObj.name}
-    {@const modalRebalance = lastResult?.indexedAtWriteTime && lastResult?.kind === "DML"}
+  {#if expandedIndexObj?.treeSummary}
+    {@const modalTree = expandedIndexObj.treeSummary}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="btree-modal-backdrop" on:click={() => (isBTreeExpanded = false)}>
+    <div class="btree-modal-backdrop" on:click={() => (expandedIndexName = null)}>
       <div class="btree-modal-card" on:click|stopPropagation>
         <div class="btree-modal-head">
           <div>
-            <strong>B+ Tree: {activeIndexObj.name}</strong>
+            <strong>B+ Tree #{expandedIndexObj.createdOrder || ''}: {expandedIndexObj.name}</strong>
             <small>ON PERSON ({modalTree.columns.join(', ')})</small>
           </div>
-          <button class="btn btn-secondary btn-xs" on:click={() => (isBTreeExpanded = false)}>✕ Close</button>
+          <button class="btn btn-secondary btn-xs" on:click={() => (expandedIndexName = null)}>✕ Close</button>
         </div>
-        <BTreeDiagram tree={modalTree} isSeek={modalSeek} isRebalance={modalRebalance} />
+        <BTreeDiagram tree={modalTree} />
       </div>
     </div>
   {/if}
@@ -869,17 +834,6 @@
     background: var(--bg-surface);
   }
 
-  .lab-path-badge {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 4px;
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-  }
-  .lab-path-badge.fast { background: var(--success-bg); color: var(--success-green); }
-  .lab-path-badge.slow { background: var(--error-bg); color: var(--error-red); }
-
   .lab-progress-box {
     padding: 10px 14px;
     background: var(--bg-subtle);
@@ -905,29 +859,27 @@
     font-size: 12px;
   }
 
-  .lab-trace-bar {
-    padding: 6px 14px;
-    border-bottom: 1px solid var(--border-light);
+  .lab-btree-log {
+    flex-shrink: 0;
+    padding: 10px 16px;
     background: var(--bg-subtle);
-    font-size: 11px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    border-top: 1px solid var(--border-light);
+    border-bottom: 1px solid var(--border-light);
+    font-family: var(--font-mono);
+    font-size: 12px;
     color: var(--text-muted);
   }
-  .lab-trace-bar.warn { color: var(--warning-amber); }
-  .lab-trace-chip { padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border-medium); font-size: 10.5px; font-weight: 600; }
-  .lab-trace-chip.selected { border-color: var(--success-green); color: var(--success-green); }
-  .lab-trace-chip.miss { border-color: var(--warning-amber); color: var(--warning-amber); }
-
-  .lab-dml-banner {
-    padding: 8px 14px;
-    font-size: 12px;
-    color: var(--success-green);
-    background: var(--success-bg);
-    border-bottom: 1px solid var(--border-light);
+  .lab-btree-log-title {
     font-weight: 600;
+    color: var(--text-main);
+    margin-bottom: 4px;
+  }
+  .lab-btree-log ul {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .lab-table-wrap {
@@ -942,9 +894,7 @@
   }
   .lab-empty-td { text-align: center; padding: 18px; color: var(--text-muted); font-size: 12px; }
   .lab-progress-box,
-  .lab-error-box,
-  .lab-trace-bar,
-  .lab-dml-banner {
+  .lab-error-box {
     flex-shrink: 0;
   }
   .lab-pager {
@@ -987,6 +937,7 @@
   .lab-empty-card strong { display: block; color: var(--text-main); margin-bottom: 4px; }
 
   .btree-card {
+    flex-shrink: 0;
     padding: 10px;
     border-radius: 8px;
     border: 1px solid var(--border-light);
@@ -995,16 +946,10 @@
     flex-direction: column;
     gap: 5px;
   }
-  .btree-card.seek { border-color: var(--success-green); }
-  .btree-card.rebalance { border-color: var(--warning-amber); }
-  .btree-card.miss { border-color: var(--error-red); }
   .btree-head { display: flex; flex-direction: column; gap: 2px; font-size: 11px; }
   .btree-head-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .bt-order { color: var(--lab-accent); font-weight: 700; margin-right: 2px; }
   .btree-head small { color: var(--text-muted); font-size: 10px; }
-  .btree-banner { font-size: 10px; font-weight: 700; padding: 3px 6px; border-radius: 4px; text-align: center; }
-  .btree-banner.seek { background: var(--success-bg); color: var(--success-green); }
-  .btree-banner.rebalance { background: rgba(245, 158, 11, 0.15); color: var(--warning-amber); }
-  .btree-banner.miss { background: var(--error-bg); color: var(--error-red); }
 
   .btree-modal-backdrop {
     position: fixed;
@@ -1046,7 +991,4 @@
   .lab-reg-scroll { flex: 1; max-height: none !important; min-height: 0; }
   .lab-reg-pager { padding: 6px 8px; border-top: 1px solid var(--border-light); background: var(--bg-subtle); display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
   .lab-storage-meta { font-size: 10.5px; color: var(--text-muted); text-align: center; padding-top: 4px; }
-
-  .lab-delta-row td { background: rgba(245, 158, 11, 0.12) !important; }
-  .lab-delta-pill { margin-left: 5px; font-size: 9px; font-weight: 700; padding: 0 4px; border-radius: 3px; background: rgba(245, 158, 11, 0.25); color: var(--warning-amber); }
 </style>
