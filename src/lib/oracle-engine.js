@@ -3356,102 +3356,171 @@ export class OracleDatabase {
     };
   }
 
-  resolveWhereSubqueries(condition) {
-    if (!condition || !/\bSELECT\b/i.test(condition)) return condition;
+  isIndexInsideSingleQuotes(str, targetIdx) {
+    let inSingle = false;
+    for (let i = 0; i < targetIdx && i < str.length; i++) {
+      if (str[i] === "'") {
+        if (inSingle && str[i + 1] === "'") {
+          i++;
+        } else {
+          inSingle = !inSingle;
+        }
+      }
+    }
+    return inSingle;
+  }
 
-    let cond = condition;
+  resolveSubqueryKind(cond, patternRegex, outerRow, deferCorrelated, buildReplacement) {
+    let out = cond;
     let safety = 0;
+    let searchFrom = 0;
 
-    // 1. Resolve IN (SELECT ...) and NOT IN (SELECT ...) using balanced parentheses
-    while (safety < 20) {
+    while (safety < 30) {
       safety++;
-      const inSelectRegex = /\b(NOT\s+)?IN\s*\(\s*(SELECT\b)/i;
-      const m = inSelectRegex.exec(cond);
+      patternRegex.lastIndex = searchFrom;
+      const m = patternRegex.exec(out);
       if (!m) break;
 
-      const openParenIdx = cond.indexOf('(', m.index);
-      const closeParenIdx = this.findMatchingParen(cond, openParenIdx);
-      if (closeParenIdx === -1) break;
-
-      const subSelect = cond.slice(openParenIdx + 1, closeParenIdx).trim();
-      const subRes = this.execSelect(subSelect);
-      const subCol = subRes.columns[0];
-      const subVals = subRes.rows.map(r => r[subCol]);
-
-      let replacement;
-      const isNot = !!m[1];
-      if (subVals.length === 0) {
-        // SQL semantics: x IN (empty) is always FALSE, x NOT IN (empty) is always TRUE
-        replacement = isNot ? '__SQL_TRUE__' : '__SQL_FALSE__';
-        // Find left-hand operand start inside current logical clause
-        const fullMatch = cond.slice(m.index, closeParenIdx + 1);
-        const before = cond.slice(0, m.index);
-        const clauseBreak = Math.max(
-          before.toUpperCase().lastIndexOf(' AND '),
-          before.toUpperCase().lastIndexOf(' OR '),
-          before.lastIndexOf('(')
-        );
-        const lhsStart = clauseBreak === -1 ? 0 : (clauseBreak + (before.slice(clauseBreak).match(/^(?:\s+AND\s+|\s+OR\s+|\()/i)?.[0].length || 1));
-        cond = cond.slice(0, lhsStart) + replacement + cond.slice(closeParenIdx + 1);
+      if (this.isIndexInsideSingleQuotes(out, m.index)) {
+        searchFrom = m.index + 1;
         continue;
       }
 
-      const formattedList = subVals.map(v => {
-        if (v === null || v === undefined) return 'NULL';
-        if (typeof v === 'number') return String(v);
-        if (typeof v === 'boolean') return v ? '1' : '0';
-        return `'${String(v).replace(/'/g, "''")}'`;
-      }).join(', ');
-
-      cond = cond.slice(0, openParenIdx) + `(${formattedList})` + cond.slice(closeParenIdx + 1);
-    }
-
-    // 2. Resolve scalar subqueries like col = (SELECT MAX(id) FROM t)
-    safety = 0;
-    while (safety < 20) {
-      safety++;
-      const scalarRegex = /(?:<=|>=|!=|<>|=|<|>)\s*\(\s*(SELECT\b)/i;
-      const m = scalarRegex.exec(cond);
-      if (!m) break;
-
-      const openParenIdx = cond.indexOf('(', m.index);
-      const closeParenIdx = this.findMatchingParen(cond, openParenIdx);
+      const openParenIdx = out.indexOf('(', m.index);
+      const closeParenIdx = this.findMatchingParen(out, openParenIdx);
       if (closeParenIdx === -1) break;
 
-      const subSelect = cond.slice(openParenIdx + 1, closeParenIdx).trim();
-      const subRes = this.execSelect(subSelect);
-      if (subRes.rows.length > 1) {
-        throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
+      const subSelect = out.slice(openParenIdx + 1, closeParenIdx).trim();
+      let subRes;
+      try {
+        subRes = this.execSelect(subSelect, outerRow);
+      } catch (err) {
+        if (deferCorrelated && err instanceof OracleError && err.code === 'ORA-00904') {
+          searchFrom = closeParenIdx + 1;
+          continue;
+        }
+        throw err;
       }
-      const val = subRes.rows.length === 0 ? null : subRes.rows[0][subRes.columns[0]];
-      let formattedVal;
-      if (val === null || val === undefined) formattedVal = 'NULL';
-      else if (typeof val === 'number') formattedVal = String(val);
-      else if (typeof val === 'boolean') formattedVal = val ? '1' : '0';
-      else formattedVal = `'${String(val).replace(/'/g, "''")}'`;
 
-      cond = cond.slice(0, openParenIdx) + formattedVal + cond.slice(closeParenIdx + 1);
+      const { startIdx, replacement } = buildReplacement(out, m, openParenIdx, closeParenIdx, subRes);
+      out = out.slice(0, startIdx) + replacement + out.slice(closeParenIdx + 1);
+      searchFrom = startIdx + replacement.length;
     }
+
+    return out;
+  }
+
+  resolveWhereSubqueries(condition, outerRow = null, deferCorrelated = false) {
+    if (!condition || !/\b(?:SELECT|WITH)\b/i.test(condition)) return condition;
+
+    let cond = condition;
+
+    // 1. Resolve EXISTS (SELECT ...) and NOT EXISTS (SELECT ...)
+    cond = this.resolveSubqueryKind(
+      cond,
+      /\b(NOT\s+)?EXISTS\s*\(\s*(?:SELECT|WITH)\b/gi,
+      outerRow,
+      deferCorrelated,
+      (_out, m, _openParenIdx, _closeParenIdx, subRes) => {
+        const isNot = !!m[1];
+        const hasRows = Boolean(subRes && subRes.rows && subRes.rows.length > 0);
+        const truth = isNot ? !hasRows : hasRows;
+        return { startIdx: m.index, replacement: truth ? '__SQL_TRUE__' : '__SQL_FALSE__' };
+      }
+    );
+
+    // 2. Resolve IN (SELECT ...) and NOT IN (SELECT ...)
+    cond = this.resolveSubqueryKind(
+      cond,
+      /\b(NOT\s+)?IN\s*\(\s*(?:SELECT|WITH)\b/gi,
+      outerRow,
+      deferCorrelated,
+      (out, m, openParenIdx, _closeParenIdx, subRes) => {
+        const subCol = subRes.columns[0];
+        const subVals = (subRes.rowArrays && subRes.rowArrays.length === subRes.rows.length)
+          ? subRes.rowArrays.map(arr => arr[0])
+          : subRes.rows.map(r => r[subCol]);
+        const isNot = !!m[1];
+
+        if (subVals.length === 0) {
+          const before = out.slice(0, m.index);
+          const clauseBreak = Math.max(
+            before.toUpperCase().lastIndexOf(' AND '),
+            before.toUpperCase().lastIndexOf(' OR '),
+            before.lastIndexOf('(')
+          );
+          const lhsStart = clauseBreak === -1 ? 0 : (clauseBreak + (before.slice(clauseBreak).match(/^(?:\s+AND\s+|\s+OR\s+|\()/i)?.[0].length || 1));
+          return { startIdx: lhsStart, replacement: isNot ? '__SQL_TRUE__' : '__SQL_FALSE__' };
+        }
+
+        const formattedList = subVals.map(v => {
+          if (v === null || v === undefined) return 'NULL';
+          if (typeof v === 'number') return String(v);
+          if (typeof v === 'boolean') return v ? '1' : '0';
+          return `'${String(v).replace(/'/g, "''")}'`;
+        }).join(', ');
+
+        return { startIdx: openParenIdx, replacement: `(${formattedList})` };
+      }
+    );
+
+    // 3. Resolve scalar subqueries like col = (SELECT MAX(id) FROM t)
+    cond = this.resolveSubqueryKind(
+      cond,
+      /(?:<=|>=|!=|<>|=|<|>)\s*\(\s*(?:SELECT|WITH)\b/gi,
+      outerRow,
+      deferCorrelated,
+      (_out, _m, openParenIdx, _closeParenIdx, subRes) => {
+        if (subRes.rows.length > 1) {
+          throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
+        }
+        const val = subRes.rows.length === 0
+          ? null
+          : (subRes.rowArrays?.[0] ? subRes.rowArrays[0][0] : subRes.rows[0][subRes.columns[0]]);
+        let formattedVal;
+        if (val === null || val === undefined) formattedVal = 'NULL';
+        else if (typeof val === 'number') formattedVal = String(val);
+        else if (typeof val === 'boolean') formattedVal = val ? '1' : '0';
+        else formattedVal = `'${String(val).replace(/'/g, "''")}'`;
+
+        return { startIdx: openParenIdx, replacement: formattedVal };
+      }
+    );
 
     return cond;
   }
 
+  expandSingleTableRow(row, tableName, alias = null) {
+    const out = { ...row };
+    const tblUpper = tableName.toUpperCase();
+    const pfxUpper = alias ? alias.toUpperCase() : tblUpper;
+    for (const [k, v] of Object.entries(row)) {
+      const upperK = k.toUpperCase();
+      out[`${tblUpper}.${upperK}`] = v;
+      if (pfxUpper !== tblUpper) {
+        out[`${pfxUpper}.${upperK}`] = v;
+      }
+    }
+    return out;
+  }
+
   execUpdate(sql) {
     const clean = sql.trim();
-    const match = clean.match(/^UPDATE\s+([a-zA-Z0-9_$#]+)\s+SET\s+([\s\S]+)$/i);
+    const match = clean.match(/^UPDATE\s+([a-zA-Z0-9_$#]+)(?:\s+(?!SET\b)([a-zA-Z0-9_$#]+))?\s+SET\s+([\s\S]+)$/i);
     if (!match) {
       throw new OracleError('ORA-00971', 'missing SET keyword');
     }
 
     const tableName = match[1].toUpperCase();
+    const tableAlias = match[2] ? match[2].toUpperCase() : null;
     const table = this.getTable(tableName);
     if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
 
-    const afterSet = match[2].trim();
+    const afterSet = match[3].trim();
     const whereIdx = this.findTopLevelKeywordIndex(afterSet, /^WHERE\b/i);
     const setAssignmentsRaw = whereIdx === -1 ? afterSet : afterSet.slice(0, whereIdx).trim();
     const rawWhereClause = whereIdx === -1 ? null : afterSet.slice(whereIdx).replace(/^WHERE\s+/i, '').trim();
-    const whereClause = rawWhereClause ? this.resolveWhereSubqueries(rawWhereClause) : null;
+    const whereClause = rawWhereClause ? this.resolveWhereSubqueries(rawWhereClause, null, true) : null;
 
     // Support both SET col = expr and multi-column SET (c1, c2) = (SELECT x, y FROM ...)
     const assignments = [];
@@ -3494,7 +3563,8 @@ export class OracleDatabase {
 
     for (let idx = 0; idx < table.rows.length; idx++) {
       const row = table.rows[idx];
-      if (!whereClause || this.evaluateWhereCondition(row, whereClause)) {
+      const evalRow = this.expandSingleTableRow(row, tableName, tableAlias);
+      if (!whereClause || this.evaluateWhereCondition(evalRow, whereClause)) {
         const tempRow = { ...row };
         for (const assign of assignments) {
           const colMeta = table.columns.find(c => c.name === assign.col);
@@ -3503,11 +3573,11 @@ export class OracleDatabase {
           if (/^default$/i.test(exprTrim)) {
             val = (colMeta.hasDefault && colMeta.defaultValue !== undefined) ? colMeta.defaultValue : null;
           } else if (/^\(\s*SELECT\b[\s\S]+\)$/i.test(exprTrim)) {
-            const subRes = this.execSelect(exprTrim.slice(1, -1).trim());
+            const subRes = this.execSelect(exprTrim.slice(1, -1).trim(), evalRow);
             if (subRes.rows.length > 1) throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
             val = subRes.rows.length === 0 ? null : subRes.rows[0][subRes.columns[0]];
           } else {
-            val = this.evaluateExpression(assign.expr, row);
+            val = this.evaluateExpression(assign.expr, evalRow);
           }
 
           if ((val === null || val === undefined) && !colMeta.nullable) {
@@ -3575,16 +3645,17 @@ export class OracleDatabase {
 
   execDelete(sql) {
     const clean = sql.trim();
-    const headMatch = clean.match(/^DELETE\s+(?:FROM\s+)?([a-zA-Z0-9_$#]+)\s*([\s\S]*)$/i);
+    const headMatch = clean.match(/^DELETE\s+(?:FROM\s+)?([a-zA-Z0-9_$#]+)(?:\s+(?!WHERE\b)([a-zA-Z0-9_$#]+))?\s*([\s\S]*)$/i);
     if (!headMatch) {
       throw new OracleError('ORA-00900', 'invalid DELETE command');
     }
 
     const tableName = headMatch[1].toUpperCase();
+    const tableAlias = headMatch[2] ? headMatch[2].toUpperCase() : null;
     const table = this.getTable(tableName);
     if (!table) throw new OracleError('ORA-00942', 'table or view does not exist');
 
-    const rest = headMatch[2].trim();
+    const rest = headMatch[3].trim();
     let whereClause = null;
     if (rest) {
       if (!/^WHERE\b/i.test(rest)) {
@@ -3594,7 +3665,7 @@ export class OracleDatabase {
       if (!rawWhere) {
         throw new OracleError('ORA-00936', 'missing expression');
       }
-      whereClause = this.resolveWhereSubqueries(rawWhere);
+      whereClause = this.resolveWhereSubqueries(rawWhere, null, true);
     }
 
     const initialCount = table.rows.length;
@@ -3602,7 +3673,10 @@ export class OracleDatabase {
     if (!whereClause) {
       table.rows = [];
     } else {
-      table.rows = table.rows.filter(row => !this.evaluateWhereCondition(row, whereClause));
+      table.rows = table.rows.filter(row => {
+        const evalRow = this.expandSingleTableRow(row, tableName, tableAlias);
+        return !this.evaluateWhereCondition(evalRow, whereClause);
+      });
     }
 
     const deletedCount = initialCount - table.rows.length;
@@ -3616,7 +3690,33 @@ export class OracleDatabase {
   }
 
   // DQL: SELECT, JOINS, GROUP BY, AGGREGATES, SET OPS
-  execSelect(sql) {
+  splitTopLevelSelectClauses(clauseTail) {
+    const clauseDefs = [
+      { key: 'WHERE', regex: /^WHERE\b/i, len: 5 },
+      { key: 'GROUP_BY', regex: /^GROUP\s+BY\b/i },
+      { key: 'HAVING', regex: /^HAVING\b/i, len: 6 },
+      { key: 'ORDER_BY', regex: /^ORDER\s+BY\b/i }
+    ];
+    const found = [];
+    for (const def of clauseDefs) {
+      const idx = this.findTopLevelKeywordIndex(clauseTail, def.regex);
+      if (idx !== -1) {
+        const kwLen = def.len || clauseTail.slice(idx).match(def.regex)[0].length;
+        found.push({ key: def.key, idx, kwLen });
+      }
+    }
+    found.sort((a, b) => a.idx - b.idx);
+
+    const out = { WHERE: null, GROUP_BY: null, HAVING: null, ORDER_BY: null, order: found.map(f => f.key) };
+    for (let i = 0; i < found.length; i++) {
+      const cur = found[i];
+      const nextIdx = i + 1 < found.length ? found[i + 1].idx : clauseTail.length;
+      out[cur.key] = clauseTail.slice(cur.idx + cur.kwLen, nextIdx).trim();
+    }
+    return { clauses: out, firstIdx: found.length > 0 ? found[0].idx : -1, found };
+  }
+
+  execSelect(sql, outerRow = null) {
     const startTime = performance.now();
     const cleanSql = sql.replace(/;+$/, '').trim();
 
@@ -3627,8 +3727,8 @@ export class OracleDatabase {
       const leftSql = cleanSql.substring(0, splitIdx).trim();
       const rightSql = cleanSql.substring(splitIdx + setOpMatch[0].length).trim();
 
-      const leftRes = this.execSelect(leftSql);
-      const rightRes = this.execSelect(rightSql);
+      const leftRes = this.execSelect(leftSql, outerRow);
+      const rightRes = this.execSelect(rightSql, outerRow);
 
       if (leftRes.columns.length !== rightRes.columns.length) {
         throw new OracleError('ORA-01789', 'query block has incorrect number of result columns');
@@ -3696,20 +3796,12 @@ export class OracleDatabase {
     if (fromIdx === -1) {
       // Oracle 23ai / SQL Developer FROM-less SELECT (defaults implicitly to DUAL, no table columns exposed)
       isFromLess = true;
-      const clauseRegex = /^(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b/i;
-      const firstClauseIdx = this.findTopLevelKeywordIndex(afterSelect, clauseRegex);
-      colsPart = (firstClauseIdx === -1 ? afterSelect : afterSelect.slice(0, firstClauseIdx)).trim();
-
-      if (firstClauseIdx !== -1) {
-        const tail = afterSelect.slice(firstClauseIdx).trim();
-        const tailMatch = tail.match(/^(?:WHERE\s+([\s\S]+?))?(?:\s*GROUP\s+BY\s+([\s\S]+?))?(?:\s*HAVING\s+([\s\S]+?))?(?:\s*ORDER\s+BY\s+([\s\S]+?))?$/i);
-        if (tailMatch) {
-          wherePart = tailMatch[1] ? tailMatch[1].trim() : null;
-          groupByPart = tailMatch[2] ? tailMatch[2].trim() : null;
-          havingPart = tailMatch[3] ? tailMatch[3].trim() : null;
-          orderByPart = tailMatch[4] ? tailMatch[4].trim() : null;
-        }
-      }
+      const split = this.splitTopLevelSelectClauses(afterSelect);
+      colsPart = (split.firstIdx === -1 ? afterSelect : afterSelect.slice(0, split.firstIdx)).trim();
+      wherePart = split.clauses.WHERE;
+      groupByPart = split.clauses.GROUP_BY;
+      havingPart = split.clauses.HAVING;
+      orderByPart = split.clauses.ORDER_BY;
 
       if (!colsPart) {
         throw new OracleError('ORA-00936', 'missing expression');
@@ -3721,39 +3813,33 @@ export class OracleDatabase {
         throw new OracleError('ORA-00936', 'missing expression');
       }
 
-      const restMatch = afterFrom.match(/^([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+GROUP\s+BY\s+([\s\S]+?))?(?:\s+HAVING\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?$/i);
-      if (!restMatch) {
+      const split = this.splitTopLevelSelectClauses(afterFrom);
+      fromPart = (split.firstIdx === -1 ? afterFrom : afterFrom.slice(0, split.firstIdx)).trim();
+      if (!fromPart) {
         throw new OracleError('ORA-00936', 'missing expression');
       }
 
-      fromPart = restMatch[1].trim();
-      wherePart = restMatch[2] ? restMatch[2].trim() : null;
-      groupByPart = restMatch[3] ? restMatch[3].trim() : null;
-      havingPart = restMatch[4] ? restMatch[4].trim() : null;
-      orderByPart = restMatch[5] ? restMatch[5].trim() : null;
+      // Check top-level clause ordering: e.g. WHERE after GROUP BY/HAVING/ORDER BY
+      const orderKeys = split.clauses.order;
+      const wherePos = orderKeys.indexOf('WHERE');
+      const groupPos = orderKeys.indexOf('GROUP_BY');
+      const havingPos = orderKeys.indexOf('HAVING');
+      const orderPos = orderKeys.indexOf('ORDER_BY');
+      if (
+        (wherePos !== -1 && ((groupPos !== -1 && wherePos > groupPos) || (havingPos !== -1 && wherePos > havingPos) || (orderPos !== -1 && wherePos > orderPos))) ||
+        (orderPos !== -1 && ((groupPos !== -1 && orderPos < groupPos) || (havingPos !== -1 && orderPos < havingPos)))
+      ) {
+        throw new OracleError('ORA-00933', 'SQL command not properly ended');
+      }
+
+      wherePart = split.clauses.WHERE;
+      groupByPart = split.clauses.GROUP_BY;
+      havingPart = split.clauses.HAVING;
+      orderByPart = split.clauses.ORDER_BY;
     }
 
     // Check for HAVING preceding GROUP BY (valid in Oracle SQL): e.g. HAVING COUNT(*) > 1 GROUP BY subject
-    if (!groupByPart && havingPart && /\bGROUP\s+BY\b/i.test(havingPart)) {
-      const parts = havingPart.split(/\bGROUP\s+BY\b/i);
-      havingPart = parts[0].trim();
-      groupByPart = parts[1].trim();
-    }
-
-    // Check for out-of-order clauses: e.g. WHERE after GROUP BY/ORDER BY
-    if (fromPart && /\b(WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b/i.test(fromPart)) {
-      throw new OracleError('ORA-00933', 'SQL command not properly ended');
-    }
-    if (wherePart && /\b(GROUP\s+BY|HAVING|ORDER\s+BY)\b/i.test(wherePart)) {
-      throw new OracleError('ORA-00933', 'SQL command not properly ended');
-    }
-    if (groupByPart && /\bWHERE\b/i.test(groupByPart)) {
-      throw new OracleError('ORA-00933', 'SQL command not properly ended');
-    }
-    if (havingPart && /\bWHERE\b/i.test(havingPart)) {
-      throw new OracleError('ORA-00933', 'SQL command not properly ended');
-    }
-    if (orderByPart && /\b(WHERE|GROUP\s+BY|HAVING)\b/i.test(orderByPart)) {
+    if (fromPart && /\bFROM\b/i.test(fromPart) && this.findTopLevelKeywordIndex(fromPart, /^FROM\b/i) !== -1) {
       throw new OracleError('ORA-00933', 'SQL command not properly ended');
     }
 
@@ -3787,6 +3873,24 @@ export class OracleDatabase {
     }
 
     let dataset = isFromLess ? [{ __FROM_LESS__: true }] : this.resolveFromClause(fromPart);
+    if (outerRow) {
+      dataset = dataset.map(r => {
+        const clone = Object.assign({}, r);
+        if (r && r.__ambiguousCols) {
+          Object.defineProperty(clone, '__ambiguousCols', {
+            value: r.__ambiguousCols,
+            enumerable: false,
+            configurable: true
+          });
+        }
+        Object.defineProperty(clone, '__outerRow', {
+          value: outerRow,
+          enumerable: false,
+          configurable: true
+        });
+        return clone;
+      });
+    }
     let schemaInfo = null;
     if (!isFromLess) {
       schemaInfo = this.getFromSchemaInfo(fromPart);
@@ -3803,7 +3907,7 @@ export class OracleDatabase {
     const schemaColumns = schemaInfo?.orderedColumns || null;
 
     if (wherePart) {
-      const resolvedWhere = this.resolveWhereSubqueries(wherePart);
+      const resolvedWhere = this.resolveWhereSubqueries(wherePart, outerRow, true);
       dataset = dataset.filter(row => this.evaluateWhereCondition(row, resolvedWhere));
     }
 
@@ -5802,6 +5906,10 @@ export class OracleDatabase {
       }
     }
 
+    if (row && row.__outerRow) {
+      return this.evaluateExpressionWithMeta(trimmed, row.__outerRow);
+    }
+
     const funcCallMatch = trimmed.match(/^([a-zA-Z_]\w*)\s*\(/);
     if (funcCallMatch && !trimmed.startsWith("'") && !trimmed.startsWith('"')) {
       const fnName = funcCallMatch[1].toUpperCase();
@@ -5820,7 +5928,7 @@ export class OracleDatabase {
 
   evaluateWhereCondition(row, condition) {
     if (!condition || !condition.trim()) return true;
-    const cond = this.resolveWhereSubqueries(condition);
+    const cond = this.resolveWhereSubqueries(condition, row, false);
     return this.evalLogicalExpression(cond.trim(), row);
   }
 

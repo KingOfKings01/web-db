@@ -211,10 +211,31 @@
     const markers = [];
     const statementStart = /^\s*(?:SELECT|INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|WITH|COMMIT|ROLLBACK|GRANT|REVOKE|SHOW|CONN|CONNECT|DISCONNECT|PASSWORD|DESC|DESCRIBE)\b/i;
     const sqlPlusCmd = /^\s*(?:CONN|CONNECT|DISCONNECT|SHOW|EXIT|QUIT|PASSWORD|DESC|DESCRIBE)\b/i;
-    const continuationEnd = /(?:\b(?:SELECT|FROM|WHERE|JOIN|ON|AND|OR|BY|INTO|VALUES|SET|AS|UNION|ALL|WHEN|THEN|ELSE|CONNECT|START|,|=|\+|-|\*|\/|\.|\()\s*)$/i;
+    const continuationEnd = /(?:\b(?:SELECT|FROM|WHERE|JOIN|ON|AND|OR|BY|INTO|VALUES|SET|AS|UNION|ALL|WHEN|THEN|ELSE|CONNECT|START)|[,=+\-*/.(])\s*$/i;
     let previousCodeLine = null;
     let previousLineNumber = 0;
     let currentStatementKind = null;
+    let parenDepth = 0;
+
+    function countParenDelta(lineText) {
+      let delta = 0;
+      let inSingle = false;
+      let inDouble = false;
+      for (let i = 0; i < lineText.length; i++) {
+        const ch = lineText[i];
+        if (ch === "'" && !inDouble) {
+          if (inSingle && lineText[i + 1] === "'") { i++; continue; }
+          inSingle = !inSingle;
+        } else if (ch === '"' && !inSingle) {
+          inDouble = !inDouble;
+        } else if (!inSingle && !inDouble) {
+          if (ch === '-' && lineText[i + 1] === '-') break;
+          if (ch === '(') delta++;
+          else if (ch === ')') delta--;
+        }
+      }
+      return delta;
+    }
 
     function addMissingSemicolon(lineNumber, message) {
       const column = lines[lineNumber - 1].trimEnd().length;
@@ -235,9 +256,9 @@
 
       const isSelectContinuation =
         /^SELECT\b/i.test(code) &&
-        (currentStatementKind === 'INSERT' || currentStatementKind === 'WITH' || currentStatementKind === 'CREATE');
+        (parenDepth > 0 || currentStatementKind === 'INSERT' || currentStatementKind === 'WITH' || currentStatementKind === 'CREATE');
 
-      if (statementStart.test(code) && previousCodeLine && !previousCodeLine.endsWith(';') &&
+      if (parenDepth === 0 && statementStart.test(code) && previousCodeLine && !previousCodeLine.endsWith(';') &&
           !continuationEnd.test(previousCodeLine) && !sqlPlusCmd.test(previousCodeLine) && !isSelectContinuation) {
         addMissingSemicolon(previousLineNumber, 'Missing semicolon before the next SQL statement.');
       }
@@ -247,10 +268,13 @@
         if (kwMatch) currentStatementKind = kwMatch[1].toUpperCase();
       }
 
+      parenDepth = Math.max(0, parenDepth + countParenDelta(line));
+
       if (code.endsWith(';') || sqlPlusCmd.test(code)) {
         previousCodeLine = null;
         previousLineNumber = 0;
         currentStatementKind = null;
+        parenDepth = 0;
       } else {
         previousCodeLine = code;
         previousLineNumber = index + 1;

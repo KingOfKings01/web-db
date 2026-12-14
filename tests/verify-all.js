@@ -1711,6 +1711,73 @@ assertTest("Duplicate SELECT column names preserve both columns and values in co
 
 db.executeScript("DROP TABLE Student; DROP TABLE Course;");
 
+// 32. Correlated & Non-Correlated EXISTS / NOT EXISTS & Multi-Line Subqueries
+db.executeScript(`
+  CREATE TABLE Course (course_id NUMBER PRIMARY KEY, subject VARCHAR2(30));
+  CREATE TABLE Student (id NUMBER PRIMARY KEY, name VARCHAR2(30), course_id NUMBER);
+  INSERT INTO Course VALUES (101, 'Science');
+  INSERT INTO Course VALUES (102, 'Math');
+  INSERT INTO Course VALUES (103, 'History');
+  INSERT INTO Student VALUES (1, 'Rohan', 101);
+  INSERT INTO Student VALUES (2, 'Sara', 102);
+`);
+
+const existsCorr = db.executeScript(`
+  SELECT subject
+  FROM Course c
+  WHERE EXISTS (
+    SELECT 1
+      FROM Student s
+      WHERE s.course_id = c.course_id
+  );;
+`)[0];
+
+const notExistsCorr = db.executeScript(`
+  SELECT subject
+  FROM Course c
+  WHERE NOT EXISTS (
+    SELECT 1
+      FROM Student s
+      WHERE s.course_id = c.course_id
+  )
+  ORDER BY subject;
+`)[0];
+
+const existsNonCorrTrue = db.executeScript("SELECT subject FROM Course WHERE EXISTS (SELECT 1 FROM Student WHERE id = 1);")[0];
+const existsNonCorrFalse = db.executeScript("SELECT subject FROM Course WHERE EXISTS (SELECT 1 FROM Student WHERE id = 999);")[0];
+const notExistsNonCorr = db.executeScript("SELECT subject FROM Course WHERE NOT EXISTS (SELECT 1 FROM Student WHERE id = 999);")[0];
+const existsInnerOrder = db.executeScript(`
+  SELECT subject
+  FROM Course c
+  WHERE EXISTS (
+    SELECT 1 FROM Student s WHERE s.course_id = c.course_id ORDER BY s.id
+  )
+  ORDER BY c.course_id DESC;
+`)[0];
+
+assertTest("EXISTS & NOT EXISTS support correlated, non-correlated, multiline newline-after-(, ;;, and inner ORDER BY",
+  existsCorr.type === 'SELECT' && existsCorr.rows.map(r => r.SUBJECT).join(',') === 'Science,Math' &&
+  notExistsCorr.type === 'SELECT' && notExistsCorr.rows.map(r => r.SUBJECT).join(',') === 'History' &&
+  existsNonCorrTrue.type === 'SELECT' && existsNonCorrTrue.rows.length === 3 &&
+  existsNonCorrFalse.type === 'SELECT' && existsNonCorrFalse.rows.length === 0 &&
+  notExistsNonCorr.type === 'SELECT' && notExistsNonCorr.rows.length === 3 &&
+  existsInnerOrder.type === 'SELECT' && existsInnerOrder.rows.map(r => r.SUBJECT).join(',') === 'Math,Science'
+);
+
+const delNotExists = db.executeScript(`
+  DELETE FROM Course c
+  WHERE NOT EXISTS (
+    SELECT 1 FROM Student s WHERE s.course_id = c.course_id
+  );
+`)[0];
+const postDelCourses = db.executeScript("SELECT subject FROM Course ORDER BY course_id;")[0];
+assertTest("DELETE with correlated NOT EXISTS deletes only unreferenced parent rows",
+  delNotExists.type === 'DML' && delNotExists.rowsAffected === 1 &&
+  postDelCourses.rows.map(r => r.SUBJECT).join(',') === 'Science,Math'
+);
+
+db.executeScript("DROP TABLE Student; DROP TABLE Course;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
