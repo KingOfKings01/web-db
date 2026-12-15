@@ -184,6 +184,13 @@ export class OracleDatabase {
   constructor() {
     this.db = this.loadFromStorage();
     this.listeners = [];
+    this.committedDbSnapshot = JSON.stringify(this.db);
+    this.savepoints = [];
+  }
+
+  commitTransactionState() {
+    this.committedDbSnapshot = JSON.stringify(this.db);
+    this.savepoints = [];
   }
 
   onChange(fn) {
@@ -253,6 +260,7 @@ export class OracleDatabase {
 
   resetDatabase() {
     this.db = JSON.parse(JSON.stringify(DEFAULT_DATABASE));
+    this.commitTransactionState();
     this.notifyChange();
     return { message: 'Database reset to default sample schema and data.' };
   }
@@ -1702,37 +1710,127 @@ export class OracleDatabase {
         case 'DELETE':
           return this.execDelete(trimmed);
         case 'CREATE':
-          return this.execCreate(trimmed);
         case 'DROP':
-          return this.execDrop(trimmed);
         case 'TRUNCATE':
-          return this.execTruncate(trimmed);
         case 'ALTER':
-          return this.execAlter(trimmed);
+        case 'CONN':
+        case 'CONNECT':
+        case 'DISCONNECT':
+        case 'GRANT':
+        case 'REVOKE': {
+          this.commitTransactionState();
+          let ddlRes;
+          if (firstWord === 'CREATE') ddlRes = this.execCreate(trimmed);
+          else if (firstWord === 'DROP') ddlRes = this.execDrop(trimmed);
+          else if (firstWord === 'TRUNCATE') ddlRes = this.execTruncate(trimmed);
+          else if (firstWord === 'ALTER') ddlRes = this.execAlter(trimmed);
+          else if (firstWord === 'CONN' || firstWord === 'CONNECT') ddlRes = this.execConnect(trimmed);
+          else if (firstWord === 'DISCONNECT') ddlRes = this.execDisconnect(trimmed);
+          else if (firstWord === 'GRANT') ddlRes = this.execGrant(trimmed);
+          else ddlRes = this.execRevoke(trimmed);
+          this.commitTransactionState();
+          return ddlRes;
+        }
         case 'DESC':
         case 'DESCRIBE':
           return this.execDescribe(trimmed);
         case 'SHOW':
           return this.execShow(trimmed);
-        case 'CONN':
-        case 'CONNECT':
-          return this.execConnect(trimmed);
-        case 'DISCONNECT':
-          return this.execDisconnect(trimmed);
-        case 'GRANT':
-          return this.execGrant(trimmed);
-        case 'REVOKE':
-          return this.execRevoke(trimmed);
         case 'COMMIT':
-          return { type: 'DML', command: trimmed, message: 'Commit complete.' };
+          return this.execCommit(trimmed);
         case 'ROLLBACK':
-          return { type: 'DML', command: trimmed, message: 'Rollback complete.' };
+          return this.execRollback(trimmed);
+        case 'SAVEPOINT':
+          return this.execSavepoint(trimmed);
+        case 'RELEASE':
+          return this.execReleaseSavepoint(trimmed);
         default:
           throw new OracleError('ORA-00900', `invalid SQL statement: '${firstWord}' not recognized`);
       }
     } finally {
       this._queryNow = prevQueryNow;
     }
+  }
+
+  execCommit(sql) {
+    const rest = sql.replace(/^COMMIT\b/i, '').trim();
+    if (rest && !/^WORK$/i.test(rest)) {
+      throw new OracleError('ORA-00933', 'SQL command not properly ended');
+    }
+    this.commitTransactionState();
+    this.notifyChange();
+    return { type: 'DML', command: sql, message: 'Commit complete.' };
+  }
+
+  execSavepoint(sql) {
+    const rest = sql.replace(/^SAVEPOINT\b/i, '').trim();
+    if (!rest) {
+      throw new OracleError('ORA-00905', 'missing keyword');
+    }
+    if (!/^[A-Z_][A-Z0-9_$#]*$/i.test(rest)) {
+      if (/\s/.test(rest)) {
+        throw new OracleError('ORA-00933', 'SQL command not properly ended');
+      }
+      throw new OracleError('ORA-00911', `invalid character in savepoint name '${rest}'`);
+    }
+    const spName = rest.toUpperCase();
+    this.savepoints = this.savepoints.filter(sp => sp.name !== spName);
+    this.savepoints.push({ name: spName, snapshot: JSON.stringify(this.db) });
+    return { type: 'DML', command: sql, message: 'Savepoint created.' };
+  }
+
+  execReleaseSavepoint(sql) {
+    const afterRelease = sql.replace(/^RELEASE\b/i, '').trim();
+    if (!afterRelease) {
+      throw new OracleError('ORA-00905', 'missing keyword');
+    }
+    const spToken = afterRelease.replace(/^SAVEPOINT\b/i, '').trim();
+    if (!spToken) {
+      throw new OracleError('ORA-00905', 'missing keyword');
+    }
+    if (/\s/.test(spToken)) {
+      throw new OracleError('ORA-00933', 'SQL command not properly ended');
+    }
+    if (!/^[A-Z_][A-Z0-9_$#]*$/i.test(spToken)) {
+      throw new OracleError('ORA-00911', `invalid character in savepoint name '${spToken}'`);
+    }
+    const spName = spToken.toUpperCase();
+    const idx = this.savepoints.findIndex(sp => sp.name === spName);
+    if (idx === -1) {
+      throw new OracleError('ORA-01086', `savepoint '${spName}' never established in this session or is invalid`);
+    }
+    this.savepoints = this.savepoints.slice(0, idx);
+    return { type: 'DML', command: sql, message: 'Savepoint released.' };
+  }
+
+  execRollback(sql) {
+    const rest = sql.replace(/^ROLLBACK\b/i, '').trim();
+    if (!rest || /^WORK$/i.test(rest)) {
+      this.db = JSON.parse(this.committedDbSnapshot);
+      this.savepoints = [];
+      this.notifyChange();
+      return { type: 'DML', command: sql, message: 'Rollback complete.' };
+    }
+    const toMatch = rest.match(/^(?:WORK\s+)?TO(?:\s+SAVEPOINT)?(?:\s+(.*))?$/i);
+    if (!toMatch) {
+      throw new OracleError('ORA-00933', 'SQL command not properly ended');
+    }
+    const spToken = (toMatch[1] || '').trim();
+    if (!spToken) {
+      throw new OracleError('ORA-00905', 'missing keyword');
+    }
+    if (/\s/.test(spToken)) {
+      throw new OracleError('ORA-00933', 'SQL command not properly ended');
+    }
+    const spName = spToken.toUpperCase();
+    const idx = this.savepoints.findIndex(sp => sp.name === spName);
+    if (idx === -1) {
+      throw new OracleError('ORA-01086', `savepoint '${spName}' never established in this session or is invalid`);
+    }
+    this.db = JSON.parse(this.savepoints[idx].snapshot);
+    this.savepoints = this.savepoints.slice(0, idx + 1);
+    this.notifyChange();
+    return { type: 'DML', command: sql, message: 'Rollback complete.' };
   }
 
   // DDL: CREATE TABLE, CREATE VIEW

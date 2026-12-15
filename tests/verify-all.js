@@ -1778,6 +1778,137 @@ assertTest("DELETE with correlated NOT EXISTS deletes only unreferenced parent r
 
 db.executeScript("DROP TABLE Student; DROP TABLE Course;");
 
+// ============================================================================
+// SECTION 33: TCL (COMMIT, ROLLBACK, SAVEPOINT, ROLLBACK TO, RELEASE SAVEPOINT)
+// ============================================================================
+console.log('\n--- Section 33: TCL (COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT) ---');
+
+db.executeScript(`
+  CREATE TABLE Tcl_Test (id NUMBER PRIMARY KEY, val VARCHAR2(20));
+  INSERT INTO Tcl_Test VALUES (1, 'initial');
+  COMMIT;
+`);
+
+// 1. Uncommitted DML undone by ROLLBACK / ROLLBACK WORK
+db.executeScript(`
+  INSERT INTO Tcl_Test VALUES (2, 'uncommitted');
+  UPDATE Tcl_Test SET val = 'changed' WHERE id = 1;
+`);
+const beforeRb = db.executeScript("SELECT id, val FROM Tcl_Test ORDER BY id;")[0];
+const rbFull = db.executeScript("ROLLBACK;")[0];
+const afterRb = db.executeScript("SELECT id, val FROM Tcl_Test ORDER BY id;")[0];
+
+assertTest("ROLLBACK undoes uncommitted INSERT and UPDATE back to last COMMIT",
+  beforeRb.rows.length === 2 &&
+  beforeRb.rows[0].VAL === 'changed' &&
+  rbFull.type === 'DML' &&
+  rbFull.message === 'Rollback complete.' &&
+  afterRb.rows.length === 1 &&
+  afterRb.rows[0].VAL === 'initial'
+);
+
+// 2. SAVEPOINT + ROLLBACK TO keeps earlier savepoint, destroys later savepoints
+db.executeScript(`
+  INSERT INTO Tcl_Test VALUES (2, 'row2');
+  SAVEPOINT sp1;
+  INSERT INTO Tcl_Test VALUES (3, 'row3');
+  SAVEPOINT sp2;
+  DELETE FROM Tcl_Test WHERE id = 1;
+`);
+const rbToSp1 = db.executeScript("ROLLBACK TO sp1;")[0];
+const afterSp1 = db.executeScript("SELECT id, val FROM Tcl_Test ORDER BY id;")[0];
+const rbToSp2AfterSp1 = db.executeScript("ROLLBACK TO SAVEPOINT sp2;")[0];
+const rbToSp1Again = db.executeScript("ROLLBACK WORK TO SAVEPOINT sp1;")[0];
+
+assertTest("ROLLBACK TO sp1 restores snapshot at sp1, preserves sp1, and discards sp2 (ORA-01086)",
+  rbToSp1.type === 'DML' &&
+  afterSp1.rows.map(r => r.ID).join(',') === '1,2' &&
+  rbToSp2AfterSp1.type === 'ERROR' && rbToSp2AfterSp1.error.code === 'ORA-01086' &&
+  rbToSp1Again.type === 'DML'
+);
+
+// 3. Reusing savepoint name moves it to current point while preserving intermediate changes
+db.executeScript(`
+  INSERT INTO Tcl_Test VALUES (3, 'row3');
+  SAVEPOINT sp1;
+  INSERT INTO Tcl_Test VALUES (4, 'row4');
+  ROLLBACK TO sp1;
+`);
+const afterMovedSp1 = db.executeScript("SELECT id FROM Tcl_Test ORDER BY id;")[0];
+assertTest("Reusing SAVEPOINT name updates its position to the latest point",
+  afterMovedSp1.rows.map(r => r.ID).join(',') === '1,2,3'
+);
+
+// 4. RELEASE SAVEPOINT preserves DML changes, destroys savepoint & subsequent ones
+db.executeScript(`
+  SAVEPOINT sp_keep;
+  INSERT INTO Tcl_Test VALUES (4, 'after_release');
+  SAVEPOINT sp_later;
+`);
+const relRes = db.executeScript("RELEASE SAVEPOINT sp_keep;")[0];
+const afterReleaseData = db.executeScript("SELECT id FROM Tcl_Test ORDER BY id;")[0];
+const rbKeepErr = db.executeScript("ROLLBACK TO sp_keep;")[0];
+const rbLaterErr = db.executeScript("ROLLBACK TO sp_later;")[0];
+
+assertTest("RELEASE SAVEPOINT preserves DML changes and destroys sp_keep & later savepoints",
+  relRes.type === 'DML' && relRes.message === 'Savepoint released.' &&
+  afterReleaseData.rows.map(r => r.ID).join(',') === '1,2,3,4' &&
+  rbKeepErr.type === 'ERROR' && rbKeepErr.error.code === 'ORA-01086' &&
+  rbLaterErr.type === 'ERROR' && rbLaterErr.error.code === 'ORA-01086'
+);
+
+// 5. Full ROLLBACK after RELEASE still rolls back uncommitted changes since COMMIT
+db.executeScript("ROLLBACK WORK;");
+const afterRbWork = db.executeScript("SELECT id FROM Tcl_Test ORDER BY id;")[0];
+assertTest("ROLLBACK WORK reverts unreleased transaction DML back to last COMMIT",
+  afterRbWork.rows.map(r => r.ID).join(',') === '1'
+);
+
+// 6. COMMIT persists changes permanently so subsequent ROLLBACK cannot undo them, and clears savepoints
+const commitRes = db.executeScript(`
+  INSERT INTO Tcl_Test VALUES (2, 'committed2');
+  SAVEPOINT sp_comm;
+  INSERT INTO Tcl_Test VALUES (3, 'committed3');
+  COMMIT WORK;
+`);
+const rbPostCommit = db.executeScript("ROLLBACK;")[0];
+const afterCommitRb = db.executeScript("SELECT id FROM Tcl_Test ORDER BY id;")[0];
+const rbClearedSp = db.executeScript("ROLLBACK TO sp_comm;")[0];
+
+assertTest("COMMIT WORK persists changes (ROLLBACK cannot undo) and clears savepoints",
+  commitRes[3].type === 'DML' && commitRes[3].message === 'Commit complete.' &&
+  rbPostCommit.type === 'DML' &&
+  afterCommitRb.rows.map(r => r.ID).join(',') === '1,2,3' &&
+  rbClearedSp.type === 'ERROR' && rbClearedSp.error.code === 'ORA-01086'
+);
+
+// 7. Implicit DDL auto-commit (INSERT then CREATE TABLE then ROLLBACK preserves both)
+db.executeScript(`
+  INSERT INTO Tcl_Test VALUES (4, 'before_ddl');
+  CREATE TABLE Tcl_Ddl (x NUMBER);
+  ROLLBACK;
+`);
+const afterDdlRb = db.executeScript("SELECT id FROM Tcl_Test ORDER BY id;")[0];
+const ddlTableCheck = db.executeScript("SELECT * FROM Tcl_Ddl;")[0];
+assertTest("DDL implicitly commits prior uncommitted DML and cannot itself be rolled back",
+  afterDdlRb.rows.map(r => r.ID).join(',') === '1,2,3,4' &&
+  ddlTableCheck.type === 'SELECT'
+);
+
+// 8. TCL syntax error handling
+const spMissingErr = db.executeScript("SAVEPOINT;")[0];
+const rbToMissingErr = db.executeScript("ROLLBACK TO;")[0];
+const commitExtraErr = db.executeScript("COMMIT EXTRA;")[0];
+const relMissingErr = db.executeScript("RELEASE SAVEPOINT;")[0];
+assertTest("TCL syntax errors return ORA-00905 / ORA-00933",
+  spMissingErr.type === 'ERROR' && spMissingErr.error.code === 'ORA-00905' &&
+  rbToMissingErr.type === 'ERROR' && rbToMissingErr.error.code === 'ORA-00905' &&
+  commitExtraErr.type === 'ERROR' && commitExtraErr.error.code === 'ORA-00933' &&
+  relMissingErr.type === 'ERROR' && relMissingErr.error.code === 'ORA-00905'
+);
+
+db.executeScript("DROP TABLE Tcl_Test; DROP TABLE Tcl_Ddl;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
