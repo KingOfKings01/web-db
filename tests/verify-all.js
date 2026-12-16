@@ -1909,6 +1909,78 @@ assertTest("TCL syntax errors return ORA-00905 / ORA-00933",
 
 db.executeScript("DROP TABLE Tcl_Test; DROP TABLE Tcl_Ddl;");
 
+// ============================================================================
+// SECTION 34: UNION / UNION ALL / INTERSECT / MINUS (Setup Guide Q1-Q15)
+// ============================================================================
+console.log('\n--- Section 34: UNION / UNION ALL / INTERSECT / MINUS ---');
+
+db.executeScript(`
+  CREATE TABLE Student (id NUMBER PRIMARY KEY, name VARCHAR2(20), marks NUMBER, course_id NUMBER);
+  CREATE TABLE Course (course_id NUMBER PRIMARY KEY, subject VARCHAR2(20), fee NUMBER);
+  INSERT INTO Student VALUES (1, 'Aman', 65, 101);
+  INSERT INTO Student VALUES (2, 'Arjun', 70, 102);
+  INSERT INTO Student VALUES (3, 'Riya', 68, 101);
+  INSERT INTO Student VALUES (4, 'Rohan', 90, 103);
+  INSERT INTO Student VALUES (5, 'Sara', 80, NULL);
+  INSERT INTO Course VALUES (101, 'sci', 4700.98);
+  INSERT INTO Course VALUES (102, 'eng', 4800.83);
+  INSERT INTO Course VALUES (103, 'math', 4500);
+  INSERT INTO Course VALUES (104, 'Hindi', 3500);
+  COMMIT;
+`);
+
+const uQ1 = db.executeScript("SELECT name FROM Student\nUNION\nSELECT subject FROM Course;")[0];
+const uQ2 = db.executeScript("SELECT name FROM Student\nUNION ALL\nSELECT subject FROM Course;")[0];
+const uQ3 = db.executeScript("SELECT course_id FROM Student\nUNION\nSELECT course_id FROM Course;")[0];
+const uQ4 = db.executeScript("SELECT course_id FROM Student\nUNION ALL\nSELECT course_id FROM Course;")[0];
+const uQ5 = db.executeScript("SELECT name FROM Student\nWHERE marks > 70\n\nUNION\n\nSELECT subject FROM Course\nWHERE fee > 4000;")[0];
+const uQ7 = db.executeScript("SELECT name AS result FROM Student\n\nUNION\n\nSELECT subject AS result FROM Course;")[0];
+const uQ8 = db.executeScript("SELECT name, marks FROM Student\n\nUNION\n\nSELECT subject, fee FROM Course;")[0];
+
+assertTest("Guide Q1-Q8: UNION, UNION ALL, blank lines, NULL dedup, headers from 1st SELECT & normalized rows",
+  uQ1.type === 'SELECT' && uQ1.rows.length === 9 && uQ1.columns[0] === 'NAME' && uQ1.rows.every(r => r.NAME !== undefined) &&
+  uQ2.type === 'SELECT' && uQ2.rows.length === 9 &&
+  uQ3.type === 'SELECT' && uQ3.rows.length === 5 && uQ3.rows.filter(r => r.COURSE_ID === null).length === 1 &&
+  uQ4.type === 'SELECT' && uQ4.rows.length === 9 && uQ4.rows.filter(r => r.COURSE_ID === 101).length === 3 &&
+  uQ5.type === 'SELECT' && uQ5.rows.length === 5 &&
+  uQ7.type === 'SELECT' && uQ7.columns[0] === 'RESULT' && uQ7.rows.length === 9 &&
+  uQ8.type === 'SELECT' && uQ8.columns.join(',') === 'NAME,MARKS' && uQ8.rows.length === 9 &&
+  uQ8.rows.some(r => r.NAME === 'sci' && r.MARKS === 4700.98)
+);
+
+const uQ10Err = db.executeScript("SELECT name, marks FROM Student UNION SELECT subject FROM Course;")[0];
+const uQ11Err = db.executeScript("SELECT name FROM Student UNION SELECT course_id FROM Course;")[0];
+const uQ11EmptyErr = db.executeScript("SELECT name FROM Student WHERE 1=0 UNION SELECT course_id FROM Course WHERE 1=0;")[0];
+const uQ11NullOk = db.executeScript("SELECT NULL FROM DUAL UNION SELECT course_id FROM Course;")[0];
+const uQ11ConvOk = db.executeScript("SELECT name FROM Student UNION SELECT TO_CHAR(course_id) FROM Course;")[0];
+
+assertTest("Guide Q10-Q11: column count throws ORA-01789 and incompatible types throw ORA-01790 (NULL & TO_CHAR succeed)",
+  uQ10Err.type === 'ERROR' && uQ10Err.error.code === 'ORA-01789' &&
+  uQ11Err.type === 'ERROR' && uQ11Err.error.code === 'ORA-01790' &&
+  uQ11EmptyErr.type === 'ERROR' && uQ11EmptyErr.error.code === 'ORA-01790' &&
+  uQ11NullOk.type === 'SELECT' && uQ11NullOk.rows.length === 5 &&
+  uQ11ConvOk.type === 'SELECT' && uQ11ConvOk.rows.length === 9
+);
+
+const uQ13Pos = db.executeScript("SELECT name FROM Student\nUNION\nSELECT subject FROM Course\nORDER BY 1;")[0];
+const uQ13Col = db.executeScript("SELECT name FROM Student\nUNION\nSELECT subject FROM Course\nORDER BY name DESC;")[0];
+const uQ3Ord = db.executeScript("SELECT course_id FROM Student UNION SELECT course_id FROM Course ORDER BY 1;")[0];
+const uEarlyOrderErr = db.executeScript("SELECT name FROM Student ORDER BY name UNION SELECT subject FROM Course;")[0];
+const uLeftAssoc = db.executeScript("SELECT 1 AS n FROM DUAL UNION SELECT 1 FROM DUAL UNION ALL SELECT 1 FROM DUAL;")[0];
+const uLiteralOp = db.executeScript("SELECT 'A UNION B' AS txt FROM DUAL UNION SELECT 'C' FROM DUAL;")[0];
+
+assertTest("Guide Q13: compound ORDER BY 1 / alias sorts combined result, rejects intermediate ORDER BY, and evaluates left-to-right",
+  uQ13Pos.type === 'SELECT' && uQ13Pos.rows[0].NAME === 'Aman' && uQ13Pos.rows[8].NAME === 'sci' &&
+  uQ13Pos.rows.map(r => r.NAME).indexOf('eng') < uQ13Pos.rows.map(r => r.NAME).indexOf('Rohan') &&
+  uQ13Col.type === 'SELECT' && uQ13Col.rows[0].NAME === 'sci' && uQ13Col.rows[8].NAME === 'Aman' &&
+  uQ3Ord.type === 'SELECT' && uQ3Ord.rows[0].COURSE_ID === 101 && uQ3Ord.rows[4].COURSE_ID === null &&
+  uEarlyOrderErr.type === 'ERROR' && uEarlyOrderErr.error.code === 'ORA-00933' &&
+  uLeftAssoc.type === 'SELECT' && uLeftAssoc.rows.length === 2 &&
+  uLiteralOp.type === 'SELECT' && uLiteralOp.rows.length === 2
+);
+
+db.executeScript("DROP TABLE Student; DROP TABLE Course;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

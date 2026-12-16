@@ -3818,53 +3818,9 @@ export class OracleDatabase {
     const startTime = performance.now();
     const cleanSql = sql.replace(/;+$/, '').trim();
 
-    const setOpMatch = cleanSql.match(/\s+(UNION\s+ALL|UNION|INTERSECT|MINUS)\s+/i);
-    if (setOpMatch) {
-      const op = setOpMatch[1].toUpperCase();
-      const splitIdx = setOpMatch.index;
-      const leftSql = cleanSql.substring(0, splitIdx).trim();
-      const rightSql = cleanSql.substring(splitIdx + setOpMatch[0].length).trim();
-
-      const leftRes = this.execSelect(leftSql, outerRow);
-      const rightRes = this.execSelect(rightSql, outerRow);
-
-      if (leftRes.columns.length !== rightRes.columns.length) {
-        throw new OracleError('ORA-01789', 'query block has incorrect number of result columns');
-      }
-
-      const toPairs = (res) => res.rows.map((row, idx) => ({
-        row,
-        values: (res.rowArrays && res.rowArrays[idx]) ? res.rowArrays[idx] : res.columns.map(c => row[c])
-      }));
-      const leftPairs = toPairs(leftRes);
-      const rightPairs = toPairs(rightRes);
-
-      let combinedPairs = [];
-      if (op === 'UNION ALL') {
-        combinedPairs = [...leftPairs, ...rightPairs];
-      } else if (op === 'UNION') {
-        const map = new Map();
-        for (const pair of [...leftPairs, ...rightPairs]) {
-          const key = JSON.stringify(pair.values);
-          if (!map.has(key)) map.set(key, pair);
-        }
-        combinedPairs = Array.from(map.values());
-      } else if (op === 'INTERSECT') {
-        const rightKeys = new Set(rightPairs.map(p => JSON.stringify(p.values)));
-        combinedPairs = leftPairs.filter(p => rightKeys.has(JSON.stringify(p.values)));
-      } else if (op === 'MINUS') {
-        const rightKeys = new Set(rightPairs.map(p => JSON.stringify(p.values)));
-        combinedPairs = leftPairs.filter(p => !rightKeys.has(JSON.stringify(p.values)));
-      }
-
-      return {
-        type: 'SELECT',
-        command: sql,
-        columns: leftRes.columns,
-        rows: combinedPairs.map(p => p.row),
-        rowArrays: combinedPairs.map(p => p.values),
-        executionTimeMs: Math.round((performance.now() - startTime) * 100) / 100
-      };
+    const splitCompound = this.splitTopLevelSetOperations(cleanSql);
+    if (splitCompound && splitCompound.operators.length > 0) {
+      return this.execCompoundSelect(sql, splitCompound, outerRow, startTime);
     }
 
     const headMatch = cleanSql.match(/^\s*SELECT\s+(DISTINCT\s+|DESTINCT\s+)?([\s\S]+)$/i);
@@ -4049,6 +4005,7 @@ export class OracleDatabase {
     const finalColumns = workingItems.length > 0
       ? workingItems[0].projectedHeaders
       : this.expandExpectedHeaders(selectExpressions, schemaColumns);
+    const columnTypes = this.inferSelectColumnTypes(selectExpressions, schemaInfo, finalColumns, finalRowArrays);
 
     const executionTime = Math.round((performance.now() - startTime) * 100) / 100;
 
@@ -4056,10 +4013,283 @@ export class OracleDatabase {
       type: 'SELECT',
       command: sql,
       columns: finalColumns,
+      columnTypes,
       rows: finalRows,
       rowArrays: finalRowArrays,
       executionTimeMs: executionTime
     };
+  }
+
+  splitTopLevelSetOperations(sql) {
+    const branches = [];
+    const operators = [];
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let startIdx = 0;
+
+    for (let i = 0; i < sql.length; i++) {
+      const ch = sql[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && sql[i + 1] === "'") i++;
+        else inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+      if (ch === '(') {
+        depth++;
+        continue;
+      }
+      if (ch === ')') {
+        if (depth > 0) depth--;
+        continue;
+      }
+      if (depth === 0) {
+        const prevCh = i > 0 ? sql[i - 1] : '';
+        if (i === 0 || /[\s)]/.test(prevCh)) {
+          const slice = sql.slice(i);
+          const m = slice.match(/^(UNION\s+ALL|UNION|INTERSECT|MINUS)(?=[\s(]|$)/i);
+          if (m) {
+            const op = m[1].toUpperCase().replace(/\s+/g, ' ');
+            branches.push(sql.slice(startIdx, i).trim());
+            operators.push(op);
+            i += m[1].length - 1;
+            startIdx = i + 1;
+          }
+        }
+      }
+    }
+
+    if (operators.length === 0) return null;
+    branches.push(sql.slice(startIdx).trim());
+    return { branches, operators };
+  }
+
+  execCompoundSelect(fullSql, { branches, operators }, outerRow, startTime) {
+    for (let i = 0; i < branches.length; i++) {
+      if (!branches[i]) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+      if (i < branches.length - 1 && this.findTopLevelKeywordIndex(branches[i], /^ORDER\s+BY\b/i) !== -1) {
+        throw new OracleError('ORA-00933', 'SQL command not properly ended');
+      }
+    }
+
+    // Detach trailing FETCH FIRST / ORDER BY from the last branch so it sorts & limits the compound result
+    let lastBranch = branches[branches.length - 1];
+    let compoundFetchFirst = null;
+    const fetchMatch = lastBranch.match(/\s+FETCH\s+FIRST\s+(\d+)\s+ROWS\s+ONLY\s*$/i);
+    if (fetchMatch) {
+      compoundFetchFirst = parseInt(fetchMatch[1], 10);
+      lastBranch = lastBranch.slice(0, fetchMatch.index).trim();
+    }
+
+    let compoundOrderBy = null;
+    const orderIdx = this.findTopLevelKeywordIndex(lastBranch, /^ORDER\s+BY\b/i);
+    if (orderIdx !== -1) {
+      compoundOrderBy = lastBranch.slice(orderIdx).replace(/^ORDER\s+BY\b/i, '').trim();
+      lastBranch = lastBranch.slice(0, orderIdx).trim();
+      if (!compoundOrderBy || compoundOrderBy.startsWith(',') || compoundOrderBy.endsWith(',')) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+    }
+
+    const normalizedBranches = [...branches.slice(0, -1), lastBranch];
+    const toPairs = (res) => res.rows.map((row, idx) => ({
+      values: (res.rowArrays && res.rowArrays[idx]) ? res.rowArrays[idx] : res.columns.map(c => row[c])
+    }));
+
+    const firstRes = this.execSelect(normalizedBranches[0], outerRow);
+    const resultColumns = firstRes.columns;
+    let accTypes = [...(firstRes.columnTypes || new Array(resultColumns.length).fill(null))];
+    let accPairs = toPairs(firstRes);
+
+    for (let k = 0; k < operators.length; k++) {
+      const op = operators[k];
+      const nextRes = this.execSelect(normalizedBranches[k + 1], outerRow);
+
+      if (resultColumns.length !== nextRes.columns.length) {
+        throw new OracleError('ORA-01789', 'query block has incorrect number of result columns');
+      }
+
+      const nextTypes = nextRes.columnTypes || new Array(resultColumns.length).fill(null);
+      for (let colIdx = 0; colIdx < resultColumns.length; colIdx++) {
+        const t1 = accTypes[colIdx];
+        const t2 = nextTypes[colIdx];
+        if (t1 && t2 && t1 !== 'NULL' && t2 !== 'NULL' && t1 !== t2) {
+          throw new OracleError('ORA-01790', 'expression must have same datatype as corresponding expression');
+        }
+        if ((!t1 || t1 === 'NULL') && t2 && t2 !== 'NULL') {
+          accTypes[colIdx] = t2;
+        }
+      }
+
+      const nextPairs = toPairs(nextRes);
+      if (op === 'UNION ALL') {
+        accPairs = [...accPairs, ...nextPairs];
+      } else if (op === 'UNION') {
+        const map = new Map();
+        for (const pair of [...accPairs, ...nextPairs]) {
+          const key = JSON.stringify(pair.values);
+          if (!map.has(key)) map.set(key, pair);
+        }
+        accPairs = Array.from(map.values());
+      } else if (op === 'INTERSECT') {
+        const rightKeys = new Set(nextPairs.map(p => JSON.stringify(p.values)));
+        const seen = new Set();
+        accPairs = accPairs.filter(p => {
+          const key = JSON.stringify(p.values);
+          if (!rightKeys.has(key) || seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+      } else if (op === 'MINUS') {
+        const rightKeys = new Set(nextPairs.map(p => JSON.stringify(p.values)));
+        const seen = new Set();
+        accPairs = accPairs.filter(p => {
+          const key = JSON.stringify(p.values);
+          if (rightKeys.has(key) || seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+      }
+    }
+
+    if (compoundOrderBy) {
+      const criteria = this.parseOrderByCriteria(compoundOrderBy);
+      const upperHeaders = resultColumns.map(c => c.toUpperCase());
+      accPairs = [...accPairs].sort((a, b) => {
+        for (const crit of criteria) {
+          let colIdx = -1;
+          if (/^\d+$/.test(crit.expr)) {
+            const pos = parseInt(crit.expr, 10);
+            if (pos < 1 || pos > resultColumns.length) {
+              throw new OracleError('ORA-01785', 'ORDER BY item must be the number of a SELECT-list expression');
+            }
+            colIdx = pos - 1;
+          } else {
+            const targetUpper = crit.expr.toUpperCase();
+            const matches = [];
+            upperHeaders.forEach((h, idx) => {
+              if (h === targetUpper) matches.push(idx);
+            });
+            if (matches.length > 1) {
+              throw new OracleError('ORA-00960', 'ambiguous column naming in select list');
+            }
+            if (matches.length === 0) {
+              throw new OracleError('ORA-00904', `"${targetUpper}": invalid identifier`);
+            }
+            colIdx = matches[0];
+          }
+
+          const valA = a.values[colIdx];
+          const valB = b.values[colIdx];
+          if (valA === valB) continue;
+          if (valA === null || valA === undefined) return crit.nullsFirst ? -1 : 1;
+          if (valB === null || valB === undefined) return crit.nullsFirst ? 1 : -1;
+          if (typeof valA === 'number' && typeof valB === 'number') {
+            return crit.dir === 'ASC' ? valA - valB : valB - valA;
+          }
+          const comp = String(valA).localeCompare(String(valB));
+          return crit.dir === 'ASC' ? comp : -comp;
+        }
+        return 0;
+      });
+    }
+
+    if (compoundFetchFirst !== null && compoundFetchFirst >= 0) {
+      accPairs = accPairs.slice(0, compoundFetchFirst);
+    }
+
+    const finalRows = accPairs.map(p => {
+      const obj = {};
+      for (let i = 0; i < resultColumns.length; i++) {
+        obj[resultColumns[i]] = p.values[i];
+      }
+      return obj;
+    });
+
+    return {
+      type: 'SELECT',
+      command: fullSql,
+      columns: resultColumns,
+      columnTypes: accTypes,
+      rows: finalRows,
+      rowArrays: accPairs.map(p => p.values),
+      executionTimeMs: Math.round((performance.now() - startTime) * 100) / 100
+    };
+  }
+
+  mapOracleTypeGroup(rawType) {
+    if (!rawType) return null;
+    const t = String(rawType).trim().toUpperCase();
+    if (/^(?:NUMBER|INT|INTEGER|SMALLINT|FLOAT|DECIMAL|NUMERIC|BINARY_FLOAT|BINARY_DOUBLE|BOOLEAN)\b/.test(t)) return 'NUMBER';
+    if (/^(?:VARCHAR2|VARCHAR|NVARCHAR2|CHAR|NCHAR|CLOB|NCLOB)\b/.test(t)) return 'CHAR';
+    if (/^(?:DATE|TIMESTAMP)\b/.test(t)) return 'DATE';
+    return null;
+  }
+
+  inferExpressionTypeGroup(rawExpr, schemaTypeMap = {}) {
+    if (!rawExpr) return null;
+    const expr = rawExpr.trim();
+    if (/^NULL$/i.test(expr)) return 'NULL';
+    if (/^'(?:[^']|'')*'$/.test(expr)) return 'CHAR';
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(expr)) return 'NUMBER';
+    if (/^(?:SYSDATE|CURRENT_DATE|SYSTIMESTAMP|CURRENT_TIMESTAMP)$/i.test(expr)) return 'DATE';
+    if (this.findTopLevelOperator && this.findTopLevelOperator(expr, '||') !== -1) return 'CHAR';
+    if (/^(?:TO_CHAR|UPPER|LOWER|INITCAP|TRIM|LTRIM|RTRIM|SUBSTR|CONCAT|LPAD|RPAD|REPLACE)\s*\(/i.test(expr)) return 'CHAR';
+    if (/^(?:TO_NUMBER|COUNT|SUM|AVG|LENGTH|INSTR|ABS|MOD|CEIL|FLOOR|SQRT|POWER|SIGN|MONTHS_BETWEEN)\s*\(/i.test(expr)) return 'NUMBER';
+    if (/^(?:TO_DATE|TO_TIMESTAMP|ADD_MONTHS|NEXT_DAY|LAST_DAY)\s*\(/i.test(expr)) return 'DATE';
+    const upper = expr.toUpperCase();
+    if (schemaTypeMap[upper]) return schemaTypeMap[upper];
+    if (/^[A-Z_][A-Z0-9_$#]*\.[A-Z_][A-Z0-9_$#]*$/i.test(expr)) {
+      const colOnly = upper.split('.')[1];
+      if (schemaTypeMap[colOnly]) return schemaTypeMap[colOnly];
+    }
+    return null;
+  }
+
+  inferSelectColumnTypes(selectExpressions, schemaInfo, finalColumns, finalRowArrays) {
+    const schemaColumns = schemaInfo?.orderedColumns || [];
+    const schemaTypeMap = schemaInfo?.columnTypeMap || {};
+    const inferred = [];
+
+    for (const item of selectExpressions) {
+      if (item.isWildcard) {
+        if (item.expr === '*') {
+          if (schemaColumns.length > 0) {
+            for (const sc of schemaColumns) inferred.push(sc.typeGroup || null);
+          } else {
+            for (let i = 0; i < finalColumns.length; i++) inferred.push(null);
+          }
+        } else {
+          const pfx = item.expr.slice(0, -2).toUpperCase();
+          for (const sc of schemaColumns) {
+            if (sc.prefixes.includes(pfx)) inferred.push(sc.typeGroup || null);
+          }
+        }
+      } else {
+        inferred.push(this.inferExpressionTypeGroup(item.expr, schemaTypeMap));
+      }
+    }
+
+    return finalColumns.map((_, colIdx) => {
+      let t = inferred[colIdx] || null;
+      if (!t || t === 'NULL') {
+        for (let r = 0; r < finalRowArrays.length; r++) {
+          const val = finalRowArrays[r]?.[colIdx];
+          if (val !== null && val !== undefined) {
+            if (typeof val === 'number') { t = 'NUMBER'; break; }
+            if (typeof val === 'string') { t = 'CHAR'; break; }
+          }
+        }
+      }
+      return t;
+    });
   }
 
   getTableColumnNames(tableName) {
@@ -4183,13 +4413,32 @@ export class OracleDatabase {
     const ambiguousCols = new Set();
     const sentinelRow = {};
     const orderedColumns = [];
+    const columnTypeMap = {};
 
     const addTableCols = (tableName, alias, coalesceSet = null) => {
-      const cols = this.getTableColumnNames(tableName);
+      const tableObj = this.getTable(tableName);
+      const viewObj = !tableObj ? this.getView(tableName) : null;
+      let colsWithTypes = [];
+      if (tableObj && tableObj.columns) {
+        colsWithTypes = tableObj.columns.map(c => ({
+          name: c.name,
+          typeGroup: this.mapOracleTypeGroup(c.type)
+        }));
+      } else if (viewObj) {
+        try {
+          const viewRes = this.execSelect(viewObj.query);
+          colsWithTypes = viewRes.columns.map((c, idx) => ({
+            name: c,
+            typeGroup: (viewRes.columnTypes && viewRes.columnTypes[idx]) || null
+          }));
+        } catch (e) {
+          colsWithTypes = [];
+        }
+      }
       const pfx = (alias || tableName).toUpperCase();
       const tbl = tableName.toUpperCase();
-      for (const c of cols) {
-        const colUpper = c.toUpperCase();
+      for (const colMeta of colsWithTypes) {
+        const colUpper = colMeta.name.toUpperCase();
         const isCoalesced = Boolean(coalesceSet && coalesceSet.has(colUpper) && seenCols.has(colUpper));
         if (seenCols.has(colUpper)) {
           if (!coalesceSet || !coalesceSet.has(colUpper)) {
@@ -4197,10 +4446,16 @@ export class OracleDatabase {
           }
         } else {
           seenCols.add(colUpper);
+          if (colMeta.typeGroup) columnTypeMap[colUpper] = colMeta.typeGroup;
+        }
+        if (colMeta.typeGroup) {
+          columnTypeMap[`${pfx}.${colUpper}`] = colMeta.typeGroup;
+          columnTypeMap[`${tbl}.${colUpper}`] = colMeta.typeGroup;
         }
         if (!isCoalesced) {
           orderedColumns.push({
             header: colUpper,
+            typeGroup: colMeta.typeGroup,
             prefixes: pfx === tbl ? [pfx] : [pfx, tbl],
             lookupKey: `${pfx}.${colUpper}`
           });
@@ -4250,7 +4505,7 @@ export class OracleDatabase {
       enumerable: false,
       configurable: true
     });
-    return { ambiguousCols, sentinelRow, orderedColumns };
+    return { ambiguousCols, sentinelRow, orderedColumns, columnTypeMap };
   }
 
   tryValidateAmbiguousOnly(fn) {

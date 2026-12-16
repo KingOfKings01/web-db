@@ -211,7 +211,7 @@
     const markers = [];
     const statementStart = /^\s*(?:SELECT|INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|WITH|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|GRANT|REVOKE|SHOW|CONN|CONNECT|DISCONNECT|PASSWORD|DESC|DESCRIBE)\b/i;
     const sqlPlusCmd = /^\s*(?:CONN|CONNECT|DISCONNECT|SHOW|EXIT|QUIT|PASSWORD|DESC|DESCRIBE)\b/i;
-    const continuationEnd = /(?:\b(?:SELECT|FROM|WHERE|JOIN|ON|AND|OR|BY|INTO|VALUES|SET|AS|UNION|ALL|WHEN|THEN|ELSE|CONNECT|START)|[,=+\-*/.(])\s*$/i;
+    const continuationEnd = /(?:\b(?:SELECT|FROM|WHERE|JOIN|ON|AND|OR|BY|INTO|VALUES|SET|AS|UNION|ALL|INTERSECT|MINUS|WHEN|THEN|ELSE|CONNECT|START)|[,=+\-*/.(])\s*$/i;
     let previousCodeLine = null;
     let previousLineNumber = 0;
     let currentStatementKind = null;
