@@ -1302,6 +1302,76 @@ export class OracleDatabase {
     return isNaN(d.getTime()) ? null : d;
   }
 
+  parseAnsiDateTimeLiteral(expr) {
+    const trimmed = String(expr || '').trim();
+    const dateMatch = trimmed.match(/^DATE\s*'([^']*)'$/i);
+    if (dateMatch) {
+      const m = dateMatch[1].trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) {
+        throw new OracleError('ORA-01861', 'literal does not match format string');
+      }
+      const year = parseInt(m[1], 10);
+      const month = parseInt(m[2], 10);
+      const day = parseInt(m[3], 10);
+      if (month < 1 || month > 12) {
+        throw new OracleError('ORA-01843', 'not a valid month');
+      }
+      const d = new Date(year, month - 1, day);
+      d.setFullYear(year);
+      if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+        throw new OracleError('ORA-01839', 'date not valid for month specified');
+      }
+      return { kind: 'DATE', dateObj: d, hasTime: false, value: this.formatCurrentDate(d) };
+    }
+
+    const tsMatch = trimmed.match(/^TIMESTAMP\s*'([^']*)'$/i);
+    if (tsMatch) {
+      const m = tsMatch[1].trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*([+-]\d{2}:\d{2}|Z))?)?$/i);
+      if (!m) {
+        throw new OracleError('ORA-01861', 'literal does not match format string');
+      }
+      const year = parseInt(m[1], 10);
+      const month = parseInt(m[2], 10);
+      const day = parseInt(m[3], 10);
+      const hh = m[4] !== undefined ? parseInt(m[4], 10) : 0;
+      const mm = m[5] !== undefined ? parseInt(m[5], 10) : 0;
+      const ss = m[6] !== undefined ? parseInt(m[6], 10) : 0;
+      const ms = m[7] !== undefined ? parseInt(m[7].slice(0, 3).padEnd(3, '0'), 10) : 0;
+      if (month < 1 || month > 12) {
+        throw new OracleError('ORA-01843', 'not a valid month');
+      }
+      if (hh > 23 || mm > 59 || ss > 59) {
+        throw new OracleError('ORA-01850', 'hour/minute/second out of range');
+      }
+      const d = new Date(year, month - 1, day, hh, mm, ss, ms);
+      d.setFullYear(year);
+      if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+        throw new OracleError('ORA-01839', 'date not valid for month specified');
+      }
+      const hasTz = Boolean(m[8]);
+      return { kind: 'TIMESTAMP', dateObj: d, hasTime: true, value: this.formatCurrentTimestamp(hasTz, d) };
+    }
+    return null;
+  }
+
+  parseColumnDefaultValue(rawDef, colType) {
+    const ansiDt = this.parseAnsiDateTimeLiteral(rawDef);
+    if (ansiDt) return this.formatDateForColumn({ type: colType }, ansiDt.kind, ansiDt.dateObj);
+    if (/^null$/i.test(rawDef)) return null;
+    if (/^(sysdate|current_date)$/i.test(rawDef)) return this.formatDateForColumn({ type: colType }, 'DATE');
+    if (/^(current_time|localtime)$/i.test(rawDef)) return this.formatDateForColumn({ type: colType }, 'TIME');
+    if (/^(current_timestamp|systimestamp)$/i.test(rawDef)) return this.formatDateForColumn({ type: colType }, 'TIMESTAMP');
+    if (/^localtimestamp$/i.test(rawDef)) return this.formatDateForColumn({ type: colType }, 'LOCALTIMESTAMP');
+    if (/^sessiontimezone$/i.test(rawDef)) return this.getSessionTimeZone();
+    if (/^dbtimezone$/i.test(rawDef)) return '+00:00';
+    if (/^user$/i.test(rawDef)) return (this.db.currentUser || 'SYS').toUpperCase();
+    if (/^true$/i.test(rawDef)) return 1;
+    if (/^false$/i.test(rawDef)) return 0;
+    if (/^'([\s\S]*)'$/.test(rawDef)) return rawDef.slice(1, -1).replace(/''/g, "'");
+    if (/^[+-]?\d+(\.\d+)?$/.test(rawDef)) return Number(rawDef);
+    return rawDef;
+  }
+
   hasTimeComponent(val) {
     if (!val) return false;
     const str = String(val).trim();
@@ -2005,37 +2075,10 @@ export class OracleDatabase {
       let hasDefault = false;
 
       while (rest.length > 0) {
-        const defMatch = rest.match(/^DEFAULT\s+('([^']*(?:''[^']*)*)'|-?\d+(?:\.\d+)?|NULL|SYSDATE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|SYSTIMESTAMP|LOCALTIMESTAMP|LOCALTIME|SESSIONTIMEZONE|DBTIMEZONE|USER|TRUE|FALSE|[a-zA-Z0-9_$#]+)/i);
+        const defMatch = rest.match(/^DEFAULT\s+(DATE\s+'(?:[^']|'')*'|TIMESTAMP\s+'(?:[^']|'')*'|'(?:[^']|'')*'|-?\d+(?:\.\d+)?|NULL|SYSDATE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|SYSTIMESTAMP|LOCALTIMESTAMP|LOCALTIME|SESSIONTIMEZONE|DBTIMEZONE|USER|TRUE|FALSE|[a-zA-Z0-9_$#]+)/i);
         if (defMatch) {
           hasDefault = true;
-          const rawDef = defMatch[1];
-          if (/^null$/i.test(rawDef)) {
-            defaultValue = null;
-          } else if (/^(sysdate|current_date)$/i.test(rawDef)) {
-            defaultValue = this.formatDateForColumn({ type: colType }, 'DATE');
-          } else if (/^(current_time|localtime)$/i.test(rawDef)) {
-            defaultValue = this.formatDateForColumn({ type: colType }, 'TIME');
-          } else if (/^(current_timestamp|systimestamp)$/i.test(rawDef)) {
-            defaultValue = this.formatDateForColumn({ type: colType }, 'TIMESTAMP');
-          } else if (/^localtimestamp$/i.test(rawDef)) {
-            defaultValue = this.formatDateForColumn({ type: colType }, 'LOCALTIMESTAMP');
-          } else if (/^sessiontimezone$/i.test(rawDef)) {
-            defaultValue = this.getSessionTimeZone();
-          } else if (/^dbtimezone$/i.test(rawDef)) {
-            defaultValue = '+00:00';
-          } else if (/^user$/i.test(rawDef)) {
-            defaultValue = (this.db.currentUser || 'SYS').toUpperCase();
-          } else if (/^true$/i.test(rawDef)) {
-            defaultValue = 1;
-          } else if (/^false$/i.test(rawDef)) {
-            defaultValue = 0;
-          } else if (/^'([\s\S]*)'$/.test(rawDef)) {
-            defaultValue = defMatch[2].replace(/''/g, "'");
-          } else if (/^[+-]?\d+(\.\d+)?$/.test(rawDef)) {
-            defaultValue = Number(rawDef);
-          } else {
-            defaultValue = rawDef;
-          }
+          defaultValue = this.parseColumnDefaultValue(defMatch[1], colType);
           rest = rest.slice(defMatch[0].length).trim();
           continue;
         }
@@ -2645,23 +2688,10 @@ export class OracleDatabase {
       let hasDefault = false;
       let nullable = true;
 
-      const defMatch = rest.match(/\bDEFAULT\s+('([^']*(?:''[^']*)*)'|-?\d+(?:\.\d+)?|NULL|SYSDATE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|SYSTIMESTAMP|LOCALTIMESTAMP|LOCALTIME|SESSIONTIMEZONE|DBTIMEZONE|USER|TRUE|FALSE|[a-zA-Z0-9_$#]+)/i);
+      const defMatch = rest.match(/\bDEFAULT\s+(DATE\s+'(?:[^']|'')*'|TIMESTAMP\s+'(?:[^']|'')*'|'(?:[^']|'')*'|-?\d+(?:\.\d+)?|NULL|SYSDATE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|SYSTIMESTAMP|LOCALTIMESTAMP|LOCALTIME|SESSIONTIMEZONE|DBTIMEZONE|USER|TRUE|FALSE|[a-zA-Z0-9_$#]+)/i);
       if (defMatch) {
         hasDefault = true;
-        const rawDef = defMatch[1];
-        if (/^null$/i.test(rawDef)) defaultValue = null;
-        else if (/^(sysdate|current_date)$/i.test(rawDef)) defaultValue = this.formatDateForColumn({ type: colType }, 'DATE');
-        else if (/^(current_time|localtime)$/i.test(rawDef)) defaultValue = this.formatDateForColumn({ type: colType }, 'TIME');
-        else if (/^(current_timestamp|systimestamp)$/i.test(rawDef)) defaultValue = this.formatDateForColumn({ type: colType }, 'TIMESTAMP');
-        else if (/^localtimestamp$/i.test(rawDef)) defaultValue = this.formatDateForColumn({ type: colType }, 'LOCALTIMESTAMP');
-        else if (/^sessiontimezone$/i.test(rawDef)) defaultValue = this.getSessionTimeZone();
-        else if (/^dbtimezone$/i.test(rawDef)) defaultValue = '+00:00';
-        else if (/^user$/i.test(rawDef)) defaultValue = (this.db.currentUser || 'SYS').toUpperCase();
-        else if (/^true$/i.test(rawDef)) defaultValue = 1;
-        else if (/^false$/i.test(rawDef)) defaultValue = 0;
-        else if (/^'([\s\S]*)'$/.test(rawDef)) defaultValue = defMatch[2].replace(/''/g, "'");
-        else if (/^[+-]?\d+(\.\d+)?$/.test(rawDef)) defaultValue = Number(rawDef);
-        else defaultValue = rawDef;
+        defaultValue = this.parseColumnDefaultValue(defMatch[1], colType);
       }
 
       if (/\bNOT\s+NULL\b/i.test(rest)) nullable = false;
@@ -4240,6 +4270,7 @@ export class OracleDatabase {
     if (/^'(?:[^']|'')*'$/.test(expr)) return 'CHAR';
     if (/^[+-]?\d+(?:\.\d+)?$/.test(expr)) return 'NUMBER';
     if (/^(?:SYSDATE|CURRENT_DATE|SYSTIMESTAMP|CURRENT_TIMESTAMP)$/i.test(expr)) return 'DATE';
+    if (/^(?:DATE|TIMESTAMP)\s*'[^']*'$/i.test(expr)) return 'DATE';
     if (this.findTopLevelOperator && this.findTopLevelOperator(expr, '||') !== -1) return 'CHAR';
     if (/^(?:TO_CHAR|UPPER|LOWER|INITCAP|TRIM|LTRIM|RTRIM|SUBSTR|CONCAT|LPAD|RPAD|REPLACE)\s*\(/i.test(expr)) return 'CHAR';
     if (/^(?:TO_NUMBER|COUNT|SUM|AVG|LENGTH|INSTR|ABS|MOD|CEIL|FLOOR|SQRT|POWER|SIGN|MONTHS_BETWEEN)\s*\(/i.test(expr)) return 'NUMBER';
@@ -4826,6 +4857,21 @@ export class OracleDatabase {
         i += word.length;
         let j = i;
         while (j < str.length && /\s/.test(str[j])) j++;
+        if (/^(?:DATE|TIMESTAMP)$/i.test(word) && j < str.length && str[j] === "'") {
+          j++;
+          while (j < str.length) {
+            if (str[j] === "'") {
+              j++;
+              if (j < str.length && str[j] === "'") j++;
+              else break;
+            } else {
+              j++;
+            }
+          }
+          i = j;
+          tokens.push('TERM');
+          continue;
+        }
         if (j < str.length && str[j] === '(') {
           let depth = 1;
           const funcStart = j + 1;
@@ -4906,7 +4952,7 @@ export class OracleDatabase {
       const trailingSingleQuoteAlias = expr.match(/^([\s\S]+?)\s+('[^']*')$/);
       if (trailingSingleQuoteAlias) {
         const preceding = trailingSingleQuoteAlias[1].trim();
-        const isOperatorEnding = /(?:[-+*/=<>!~|,]|\|\||\b(?:LIKE|IN|IS|AND|OR|NOT|THEN|ELSE|WHEN|CASE|BETWEEN))\s*$/i.test(preceding);
+        const isOperatorEnding = /(?:[-+*/=<>!~|,]|\|\||\b(?:LIKE|IN|IS|AND|OR|NOT|THEN|ELSE|WHEN|CASE|BETWEEN|DATE|TIMESTAMP))\s*$/i.test(preceding);
         if (!isOperatorEnding) {
           throw new OracleError('ORA-00923', 'FROM keyword not found where expected');
         }
@@ -4951,7 +4997,7 @@ export class OracleDatabase {
         if (spaceMatch && !isAggOrFunc) {
           const preceding = spaceMatch[1].trim();
           const rawAlias = spaceMatch[2].trim();
-          const isOperatorEnding = /(?:[-+*/=<>!~|,]|\|\||\b(?:LIKE|IN|IS|AND|OR|NOT|THEN|ELSE|WHEN|CASE|BETWEEN))\s*$/i.test(preceding);
+          const isOperatorEnding = /(?:[-+*/=<>!~|,]|\|\||\b(?:LIKE|IN|IS|AND|OR|NOT|THEN|ELSE|WHEN|CASE|BETWEEN|DATE|TIMESTAMP))\s*$/i.test(preceding);
 
           if (!isOperatorEnding && !(rawAlias.toUpperCase() === 'END' && /\bCASE\b/i.test(preceding))) {
             if (rawAlias.startsWith('"') && rawAlias.endsWith('"')) {
@@ -6224,6 +6270,8 @@ export class OracleDatabase {
     if (/^null$/i.test(trimmed)) return meta(null);
     if (/^true$/i.test(trimmed)) return meta(1);
     if (/^false$/i.test(trimmed)) return meta(0);
+    const ansiDt = this.parseAnsiDateTimeLiteral(trimmed);
+    if (ansiDt) return meta(ansiDt.value, true, ansiDt.dateObj, ansiDt.hasTime);
     if (/^'([^']*(?:''[^']*)*)'$/.test(trimmed)) {
       return meta(trimmed.slice(1, -1).replace(/''/g, "'"));
     }
@@ -6838,8 +6886,8 @@ export class OracleDatabase {
       const cur = tokens[k];
       const next = tokens[k + 1];
 
-      // Identifier followed by '(' is a function call
-      if (cur.type === 'ATOM' && next.type === 'PAREN') {
+      // Identifier followed by '(' is a function call; DATE/TIMESTAMP followed by '...' is an ANSI datetime literal
+      if (cur.type === 'ATOM' && (next.type === 'PAREN' || (/^(?:DATE|TIMESTAMP)$/i.test(cur.val) && next.type === 'LITERAL'))) {
         continue;
       }
 
@@ -6870,6 +6918,12 @@ export class OracleDatabase {
     // 1. Single-quoted string literal: '...' (handle escaped '' inside)
     if (/^'([\s\S]*)'$/.test(trimmed)) {
       return trimmed.slice(1, -1).replace(/''/g, "'");
+    }
+
+    // 1b. ANSI DATE 'YYYY-MM-DD' / TIMESTAMP 'YYYY-MM-DD HH:MI:SS' literals
+    const ansiDt = this.parseAnsiDateTimeLiteral(trimmed);
+    if (ansiDt) {
+      return colMeta ? this.formatDateForColumn(colMeta, ansiDt.kind, ansiDt.dateObj) : ansiDt.value;
     }
 
     // 2. Numeric literal (integers, decimals: e.g. 1, 47000.98, -10, +5.5, .5)

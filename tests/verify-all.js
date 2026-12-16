@@ -1981,6 +1981,55 @@ assertTest("Guide Q13: compound ORDER BY 1 / alias sorts combined result, reject
 
 db.executeScript("DROP TABLE Student; DROP TABLE Course;");
 
+// ============================================================================
+// SECTION 35: ANSI DATE & TIMESTAMP LITERALS (DATE 'YYYY-MM-DD')
+// ============================================================================
+console.log('\n--- Section 35: ANSI DATE & TIMESTAMP Literals ---');
+
+const ansiSetup = db.executeScript(`
+  CREATE TABLE Former_Employees (
+    id NUMBER PRIMARY KEY,
+    name VARCHAR2(30),
+    dept VARCHAR2(20),
+    salary NUMBER,
+    exit_date DATE DEFAULT DATE '2025-01-01'
+  );
+  INSERT INTO Former_Employees (id, name, dept, salary) VALUES (8, 'Neha', 'Sales', 38000);
+  INSERT ALL
+    INTO Former_Employees VALUES (9, 'Rohan', 'IT', 45000, DATE '2025-12-16')
+    INTO Former_Employees VALUES (10, 'Vikas', 'Finance', 48000, DATE '2025-11-30')
+  SELECT * FROM DUAL;
+  SELECT id, exit_date FROM Former_Employees ORDER BY id;
+`);
+
+const ansiSelExpr = db.executeScript(`
+  SELECT DATE '2025-12-16' AS d1,
+         DATE '2025-12-16' + 4 AS d_plus,
+         TO_CHAR(DATE '2025-12-16', 'YYYY-MM-DD') AS iso_d
+  FROM DUAL;
+`)[0];
+
+const ansiBadFmt = db.executeScript("INSERT INTO Former_Employees VALUES (11, 'Bad', 'IT', 1000, DATE '16-12-2025');")[0];
+const ansiBadCal = db.executeScript("SELECT DATE '2025-02-30' FROM DUAL;")[0];
+const ansiRows = ansiSetup[3];
+
+assertTest("ANSI DATE literal works in CREATE DEFAULT, INSERT INTO, INSERT ALL, SELECT, date arithmetic, TO_CHAR, and rejects invalid formats",
+  ansiSetup[1].type === 'DML' &&
+  ansiSetup[2].type === 'DML' && ansiSetup[2].rowsAffected === 2 &&
+  ansiRows.type === 'SELECT' && ansiRows.rows.length === 3 &&
+  ansiRows.rows[0].EXIT_DATE === '01-JAN-25' &&
+  ansiRows.rows[1].EXIT_DATE === '16-DEC-25' &&
+  ansiRows.rows[2].EXIT_DATE === '30-NOV-25' &&
+  ansiSelExpr.type === 'SELECT' &&
+  ansiSelExpr.rows[0].D1 === '16-DEC-25' &&
+  ansiSelExpr.rows[0].D_PLUS === '20-DEC-25' &&
+  ansiSelExpr.rows[0].ISO_D === '2025-12-16' &&
+  ansiBadFmt.type === 'ERROR' && ansiBadFmt.error.code === 'ORA-01861' &&
+  ansiBadCal.type === 'ERROR' && ansiBadCal.error.code === 'ORA-01839'
+);
+
+db.executeScript("DROP TABLE Former_Employees;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);
