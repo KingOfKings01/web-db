@@ -2030,6 +2030,111 @@ assertTest("ANSI DATE literal works in CREATE DEFAULT, INSERT INTO, INSERT ALL, 
 
 db.executeScript("DROP TABLE Former_Employees;");
 
+// ============================================================================
+// SECTION 36: PAIRWISE IN, SCALAR SELECT SUBQUERIES, WITH CTE & RECURSIVE CTE
+// ============================================================================
+console.log('\n--- Section 36: Pairwise IN, Scalar Subqueries, WITH & Recursive WITH ---');
+
+db.executeScript(`
+  CREATE TABLE Student (
+    id NUMBER PRIMARY KEY,
+    name VARCHAR2(15) NOT NULL,
+    date_of_join DATE DEFAULT CURRENT_DATE,
+    is_transfer BOOLEAN DEFAULT FALSE,
+    gender CHAR,
+    marks NUMBER,
+    course_id NUMBER
+  );
+  CREATE TABLE Course (
+    course_id NUMBER NOT NULL PRIMARY KEY,
+    subject VARCHAR2(10) NOT NULL UNIQUE,
+    fee FLOAT
+  );
+  INSERT INTO Course VALUES (101, 'sci', 4700.98);
+  INSERT INTO Course VALUES (102, 'eng', 4800.83);
+  INSERT INTO Course VALUES (103, 'math', 4200.81);
+  INSERT INTO Course VALUES (104, 'Hindi', 3500.81);
+  INSERT INTO Student VALUES (1, 'Rohan', DEFAULT, true, 'M', 90, 101);
+  INSERT INTO Student VALUES (2, 'Sara', '12-NOV-26', false, 'F', 80, 102);
+  INSERT INTO Student VALUES (3, 'Riya', '12-NOV-26', DEFAULT, 'F', 68, 101);
+  INSERT INTO Student VALUES (4, 'Aman', '12-NOV-26', DEFAULT, 'M', 60, 103);
+  INSERT INTO Student VALUES (5, 'Arjun', '18-DEC-26', DEFAULT, 'M', NULL, NULL);
+  COMMIT;
+`);
+
+const pwLit = db.executeScript("SELECT name FROM Student WHERE (course_id, marks) IN ((101,90), (102,80), (103,60)) ORDER BY id;")[0];
+const pwSub = db.executeScript("SELECT name FROM Student WHERE (course_id, marks) IN (SELECT course_id, MAX(marks) FROM Student WHERE course_id IS NOT NULL GROUP BY course_id) ORDER BY id;")[0];
+const pwNotIn = db.executeScript("SELECT name FROM Student WHERE (course_id, marks) NOT IN ((101,90), (102,80)) ORDER BY id;")[0];
+
+assertTest("Pairwise tuple IN and NOT IN work for literal pairs and multi-column subqueries",
+  pwLit.type === 'SELECT' && pwLit.rows.map(r => r.NAME).join(',') === 'Rohan,Sara,Aman' &&
+  pwSub.type === 'SELECT' && pwSub.rows.map(r => r.NAME).join(',') === 'Rohan,Sara,Aman' &&
+  pwNotIn.type === 'SELECT' && pwNotIn.rows.map(r => r.NAME).join(',') === 'Riya,Aman'
+);
+
+const scalarCol = db.executeScript("SELECT name, marks, (SELECT AVG(marks) FROM Student) AS class_avg FROM Student ORDER BY id;")[0];
+const scalarDiff = db.executeScript("SELECT name, marks, marks - (SELECT AVG(marks) FROM Student) AS diff FROM Student ORDER BY id;")[0];
+const scalarMultiRowErr = db.executeScript("SELECT (SELECT marks FROM Student) FROM DUAL;")[0];
+
+assertTest("Scalar subqueries work in SELECT expressions & arithmetic without triggering ORA-00937",
+  scalarCol.type === 'SELECT' && scalarCol.rows.length === 5 &&
+  scalarCol.rows[0].CLASS_AVG === 74.5 &&
+  scalarDiff.type === 'SELECT' &&
+  scalarDiff.rows[0].DIFF === 15.5 && scalarDiff.rows[3].DIFF === -14.5 && scalarDiff.rows[4].DIFF === null &&
+  scalarMultiRowErr.type === 'ERROR' && scalarMultiRowErr.error.code === 'ORA-01427'
+);
+
+const cteSimple = db.executeScript(`
+  WITH course_avg AS (
+    SELECT course_id, ROUND(AVG(marks), 2) AS avg_marks
+    FROM Student
+    WHERE course_id IS NOT NULL
+    GROUP BY course_id
+  )
+  SELECT * FROM course_avg ORDER BY course_id;
+`)[0];
+
+const cteJoin = db.executeScript(`
+  WITH course_avg AS (
+    SELECT course_id, ROUND(AVG(marks), 2) AS avg_marks
+    FROM Student
+    WHERE course_id IS NOT NULL
+    GROUP BY course_id
+  )
+  SELECT c.subject, a.avg_marks
+  FROM course_avg a
+  JOIN Course c ON c.course_id = a.course_id
+  WHERE a.avg_marks > 70
+  ORDER BY a.avg_marks;
+`)[0];
+
+const cteRec = db.executeScript(`
+  WITH count_generator (n) AS (
+    SELECT 1 FROM dual
+    UNION ALL
+    SELECT n + 1 FROM count_generator WHERE n < 5
+  )
+  SELECT n FROM count_generator;
+`)[0];
+
+const cteCycleErr = db.executeScript(`
+  WITH inf (n) AS (
+    SELECT 1 FROM dual
+    UNION ALL
+    SELECT n + 1 FROM inf
+  )
+  SELECT n FROM inf;
+`)[0];
+
+assertTest("WITH CTEs, CTE JOINs, and recursive WITH CTEs (plus cycle guard ORA-32044) work accurately",
+  cteSimple.type === 'SELECT' && cteSimple.rows.length === 3 && cteSimple.rows[0].AVG_MARKS === 79 &&
+  cteJoin.type === 'SELECT' && cteJoin.rows.map(r => `${r.SUBJECT}:${r.AVG_MARKS}`).join(',') === 'sci:79,eng:80' &&
+  cteRec.type === 'SELECT' && cteRec.rows.map(r => r.N).join(',') === '1,2,3,4,5' &&
+  cteCycleErr.type === 'ERROR' && cteCycleErr.error.code === 'ORA-32044'
+);
+
+db.executeScript("DROP TABLE Student; DROP TABLE Course;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

@@ -186,6 +186,7 @@ export class OracleDatabase {
     this.listeners = [];
     this.committedDbSnapshot = JSON.stringify(this.db);
     this.savepoints = [];
+    this._cteScopes = [];
   }
 
   commitTransactionState() {
@@ -3557,20 +3558,20 @@ export class OracleDatabase {
       }
     );
 
-    // 2. Resolve IN (SELECT ...) and NOT IN (SELECT ...)
+    // 2. Resolve IN (SELECT ...) and NOT IN (SELECT ...), including multi-column pairwise tuples
     cond = this.resolveSubqueryKind(
       cond,
       /\b(NOT\s+)?IN\s*\(\s*(?:SELECT|WITH)\b/gi,
       outerRow,
       deferCorrelated,
       (out, m, openParenIdx, _closeParenIdx, subRes) => {
-        const subCol = subRes.columns[0];
-        const subVals = (subRes.rowArrays && subRes.rowArrays.length === subRes.rows.length)
-          ? subRes.rowArrays.map(arr => arr[0])
-          : subRes.rows.map(r => r[subCol]);
+        const colCount = subRes.columns ? subRes.columns.length : 1;
+        const subRows = (subRes.rowArrays && subRes.rowArrays.length === subRes.rows.length)
+          ? subRes.rowArrays
+          : subRes.rows.map(r => subRes.columns.map(c => r[c]));
         const isNot = !!m[1];
 
-        if (subVals.length === 0) {
+        if (subRows.length === 0) {
           const before = out.slice(0, m.index);
           const clauseBreak = Math.max(
             before.toUpperCase().lastIndexOf(' AND '),
@@ -3581,12 +3582,16 @@ export class OracleDatabase {
           return { startIdx: lhsStart, replacement: isNot ? '__SQL_TRUE__' : '__SQL_FALSE__' };
         }
 
-        const formattedList = subVals.map(v => {
+        const formatScalar = (v) => {
           if (v === null || v === undefined) return 'NULL';
           if (typeof v === 'number') return String(v);
           if (typeof v === 'boolean') return v ? '1' : '0';
           return `'${String(v).replace(/'/g, "''")}'`;
-        }).join(', ');
+        };
+
+        const formattedList = colCount > 1
+          ? subRows.map(arr => `(${arr.map(formatScalar).join(', ')})`).join(', ')
+          : subRows.map(arr => formatScalar(arr[0])).join(', ');
 
         return { startIdx: openParenIdx, replacement: `(${formattedList})` };
       }
@@ -3844,9 +3849,178 @@ export class OracleDatabase {
     return { clauses: out, firstIdx: found.length > 0 ? found[0].idx : -1, found };
   }
 
+  resolveCte(tableName) {
+    if (!tableName || !this._cteScopes || this._cteScopes.length === 0) return null;
+    const key = tableName.toUpperCase();
+    for (let i = this._cteScopes.length - 1; i >= 0; i--) {
+      if (this._cteScopes[i][key]) return this._cteScopes[i][key];
+    }
+    return null;
+  }
+
+  execWithQuery(sql, outerRow = null, startTime = performance.now()) {
+    const cleanSql = sql.replace(/;+$/, '').trim();
+    let rest = cleanSql.replace(/^WITH\s+/i, '').trim();
+    if (!rest) {
+      throw new OracleError('ORA-00936', 'missing expression');
+    }
+
+    const cteDefs = [];
+    while (rest.length > 0) {
+      const nameMatch = rest.match(/^([a-zA-Z_][a-zA-Z0-9_$#]*)\s*/);
+      if (!nameMatch) {
+        throw new OracleError('ORA-00936', 'missing expression');
+      }
+      const cteName = nameMatch[1].toUpperCase();
+      rest = rest.slice(nameMatch[0].length).trim();
+
+      let explicitCols = null;
+      if (rest.startsWith('(')) {
+        const colEnd = this.findMatchingParen(rest, 0);
+        if (colEnd === -1) throw new OracleError('ORA-00907', 'missing right parenthesis');
+        explicitCols = this.splitCommaExpressions(rest.slice(1, colEnd)).map(c =>
+          c.trim().replace(/^"|"$/g, '').toUpperCase()
+        );
+        rest = rest.slice(colEnd + 1).trim();
+      }
+
+      const asMatch = rest.match(/^AS\s*\(/i);
+      if (!asMatch) {
+        throw new OracleError('ORA-00905', 'missing keyword');
+      }
+      const openIdx = asMatch[0].length - 1;
+      const closeIdx = this.findMatchingParen(rest, openIdx);
+      if (closeIdx === -1) throw new OracleError('ORA-00907', 'missing right parenthesis');
+
+      const cteBody = rest.slice(openIdx + 1, closeIdx).trim();
+      if (!cteBody) throw new OracleError('ORA-00936', 'missing expression');
+      cteDefs.push({ cteName, explicitCols, cteBody });
+
+      rest = rest.slice(closeIdx + 1).trim();
+      if (rest.startsWith(',')) {
+        rest = rest.slice(1).trim();
+        continue;
+      }
+      break;
+    }
+
+    if (!rest) {
+      throw new OracleError('ORA-00928', 'missing SELECT keyword');
+    }
+
+    const applyCteColumns = (res, explicitCols) => {
+      if (!explicitCols) return res;
+      if (explicitCols.length !== res.columns.length) {
+        throw new OracleError('ORA-01789', 'query block has incorrect number of result columns');
+      }
+      const mappedRows = res.rows.map((r, rIdx) => {
+        const vals = (res.rowArrays && res.rowArrays[rIdx]) ? res.rowArrays[rIdx] : res.columns.map(c => r[c]);
+        const obj = {};
+        explicitCols.forEach((col, i) => { obj[col] = vals[i]; });
+        return obj;
+      });
+      return {
+        ...res,
+        columns: explicitCols,
+        rows: mappedRows
+      };
+    };
+
+    const referencesTableName = (querySql, targetNameUpper) => {
+      const stripped = querySql.replace(/'(?:[^']|'')*'/g, "''");
+      const re = new RegExp(`\\b${targetNameUpper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      return re.test(stripped);
+    };
+
+    const scope = {};
+    this._cteScopes.push(scope);
+    try {
+      for (const def of cteDefs) {
+        const splitBody = this.splitTopLevelSetOperations(def.cteBody);
+        const recStartIdx = splitBody
+          ? splitBody.branches.findIndex((br, idx) => idx > 0 && referencesTableName(br, def.cteName))
+          : -1;
+
+        if (splitBody && recStartIdx !== -1) {
+          const anchorBranches = splitBody.branches.slice(0, recStartIdx);
+          const anchorOps = splitBody.operators.slice(0, recStartIdx - 1);
+          const anchorSql = anchorBranches.reduce((acc, br, i) => (i === 0 ? br : `${acc} ${anchorOps[i - 1]} ${br}`), '');
+          const anchorRes = applyCteColumns(this.execSelect(anchorSql, outerRow), def.explicitCols);
+          const cols = anchorRes.columns;
+          const colTypes = anchorRes.columnTypes || new Array(cols.length).fill(null);
+
+          const makeCteTable = (rowsList) => ({
+            name: def.cteName,
+            columns: cols,
+            columnTypes: colTypes,
+            rows: rowsList,
+            rowArrays: rowsList.map(r => cols.map(c => r[c]))
+          });
+
+          let workingRows = anchorRes.rows;
+          const accumulatedRows = [...anchorRes.rows];
+          const seenKeys = new Set(accumulatedRows.map(r => JSON.stringify(cols.map(c => r[c]))));
+          const MAX_RECURSIVE_DEPTH = 1000;
+
+          for (let iter = 0; iter < MAX_RECURSIVE_DEPTH && workingRows.length > 0; iter++) {
+            scope[def.cteName] = makeCteTable(workingRows);
+            const nextWorking = [];
+
+            for (let b = recStartIdx; b < splitBody.branches.length; b++) {
+              const op = splitBody.operators[b - 1];
+              const stepRes = applyCteColumns(this.execSelect(splitBody.branches[b], outerRow), def.explicitCols);
+              if (stepRes.columns.length !== cols.length) {
+                throw new OracleError('ORA-01789', 'query block has incorrect number of result columns');
+              }
+              for (const row of stepRes.rows) {
+                if (op === 'UNION') {
+                  const key = JSON.stringify(cols.map(c => row[c]));
+                  if (seenKeys.has(key)) continue;
+                  seenKeys.add(key);
+                }
+                accumulatedRows.push(row);
+                nextWorking.push(row);
+              }
+            }
+
+            workingRows = nextWorking;
+            if (iter === MAX_RECURSIVE_DEPTH - 1 && nextWorking.length > 0) {
+              throw new OracleError('ORA-32044', 'cycle detected while executing recursive WITH query');
+            }
+          }
+
+          scope[def.cteName] = makeCteTable(accumulatedRows);
+        } else {
+          const cteRes = applyCteColumns(this.execSelect(def.cteBody, outerRow), def.explicitCols);
+          const cols = cteRes.columns;
+          scope[def.cteName] = {
+            name: def.cteName,
+            columns: cols,
+            columnTypes: cteRes.columnTypes || new Array(cols.length).fill(null),
+            rows: cteRes.rows,
+            rowArrays: cteRes.rowArrays || cteRes.rows.map(r => cols.map(c => r[c]))
+          };
+        }
+      }
+
+      const mainRes = this.execSelect(rest, outerRow);
+      return {
+        ...mainRes,
+        command: sql,
+        executionTimeMs: Math.round((performance.now() - startTime) * 100) / 100
+      };
+    } finally {
+      this._cteScopes.pop();
+    }
+  }
+
   execSelect(sql, outerRow = null) {
     const startTime = performance.now();
     const cleanSql = sql.replace(/;+$/, '').trim();
+
+    if (/^WITH\b/i.test(cleanSql)) {
+      return this.execWithQuery(sql, outerRow, startTime);
+    }
 
     const splitCompound = this.splitTopLevelSetOperations(cleanSql);
     if (splitCompound && splitCompound.operators.length > 0) {
@@ -4325,6 +4499,10 @@ export class OracleDatabase {
 
   getTableColumnNames(tableName) {
     if (!tableName) return [];
+    const cte = this.resolveCte(tableName);
+    if (cte && cte.columns) {
+      return cte.columns.map(c => c.toUpperCase());
+    }
     const table = this.getTable(tableName);
     if (table && table.columns) {
       return table.columns.map(c => c.name.toUpperCase());
@@ -4447,10 +4625,16 @@ export class OracleDatabase {
     const columnTypeMap = {};
 
     const addTableCols = (tableName, alias, coalesceSet = null) => {
-      const tableObj = this.getTable(tableName);
-      const viewObj = !tableObj ? this.getView(tableName) : null;
+      const cteObj = this.resolveCte(tableName);
+      const tableObj = !cteObj ? this.getTable(tableName) : null;
+      const viewObj = (!cteObj && !tableObj) ? this.getView(tableName) : null;
       let colsWithTypes = [];
-      if (tableObj && tableObj.columns) {
+      if (cteObj && cteObj.columns) {
+        colsWithTypes = cteObj.columns.map((c, idx) => ({
+          name: c,
+          typeGroup: (cteObj.columnTypes && cteObj.columnTypes[idx]) || null
+        }));
+      } else if (tableObj && tableObj.columns) {
         colsWithTypes = tableObj.columns.map(c => ({
           name: c.name,
           typeGroup: this.mapOracleTypeGroup(c.type)
@@ -4683,18 +4867,24 @@ export class OracleDatabase {
     let rawRows = [];
     let colNames = [];
 
-    const table = this.getTable(tableName);
-    if (table) {
-      rawRows = table.rows;
-      colNames = table.columns.map(c => c.name);
+    const cte = this.resolveCte(tableName);
+    if (cte) {
+      rawRows = cte.rows;
+      colNames = cte.columns;
     } else {
-      const view = this.getView(tableName);
-      if (view) {
-        const viewRes = this.execSelect(view.query);
-        rawRows = viewRes.rows;
-        colNames = viewRes.columns;
+      const table = this.getTable(tableName);
+      if (table) {
+        rawRows = table.rows;
+        colNames = table.columns.map(c => c.name);
       } else {
-        throw new OracleError('ORA-00942', 'table or view does not exist');
+        const view = this.getView(tableName);
+        if (view) {
+          const viewRes = this.execSelect(view.query);
+          rawRows = viewRes.rows;
+          colNames = viewRes.columns;
+        } else {
+          throw new OracleError('ORA-00942', 'table or view does not exist');
+        }
       }
     }
 
@@ -4921,6 +5111,54 @@ export class OracleDatabase {
     return false;
   }
 
+  hasTopLevelAggregate(expr) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let skipDepth = -1;
+    const str = String(expr || '');
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "'" && !inDouble) {
+        if (inSingle && str[i + 1] === "'") i++;
+        else inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+
+      if (ch === '(') {
+        depth++;
+        if (skipDepth === -1) {
+          const inner = str.slice(i + 1).trimStart();
+          if (/^(?:SELECT|WITH)\b/i.test(inner)) {
+            skipDepth = depth;
+          }
+        }
+        continue;
+      }
+      if (ch === ')') {
+        if (skipDepth === depth) skipDepth = -1;
+        if (depth > 0) depth--;
+        continue;
+      }
+
+      if (skipDepth === -1) {
+        const prev = i > 0 ? str[i - 1] : ' ';
+        if (!/[a-zA-Z0-9_$#]/.test(prev)) {
+          if (/^(?:COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(str.slice(i))) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   parseSelectColumns(colsStr) {
     if (colsStr.trim() === '*') {
       return [{ expr: '*', alias: '*', isWildcard: true, isAggregate: false }];
@@ -5029,7 +5267,7 @@ export class OracleDatabase {
         throw new OracleError('ORA-00923', 'FROM keyword not found where expected');
       }
 
-      const isAgg = /\b(COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(expr);
+      const isAgg = this.hasTopLevelAggregate(expr);
       parsed.push({
         expr,
         alias: alias || expr.toUpperCase(),
@@ -5786,7 +6024,7 @@ export class OracleDatabase {
     }
 
     // Strip redundant outer matching parentheses around expressions (quote-aware)
-    if (trimmed.startsWith('(') && trimmed.endsWith(')') && !/^\(\s*SELECT\b/i.test(trimmed)) {
+    if (trimmed.startsWith('(') && trimmed.endsWith(')') && !/^\(\s*(?:SELECT|WITH)\b/i.test(trimmed)) {
       let depth = 0;
       let inSingle = false;
       let inDouble = false;
@@ -5815,6 +6053,32 @@ export class OracleDatabase {
       if (matchedOuter) {
         return this.evaluateExpressionWithMeta(trimmed.slice(1, -1).trim(), row);
       }
+    }
+
+    // 0b. Scalar subquery expression: (SELECT ...) or (WITH ...)
+    if (trimmed.startsWith('(') && trimmed.endsWith(')') && /^\(\s*(?:SELECT|WITH)\b/i.test(trimmed) &&
+        this.findMatchingParen(trimmed, 0) === trimmed.length - 1) {
+      const subSql = trimmed.slice(1, -1).trim();
+      const subRes = this.execSelect(subSql, row);
+      if (subRes.columns && subRes.columns.length > 1) {
+        throw new OracleError('ORA-00913', 'too many values');
+      }
+      if (subRes.rows.length > 1) {
+        throw new OracleError('ORA-01427', 'single-row subquery returns more than one row');
+      }
+      if (subRes.rows.length === 0) {
+        return meta(null);
+      }
+      const val = (subRes.rowArrays && subRes.rowArrays[0])
+        ? subRes.rowArrays[0][0]
+        : subRes.rows[0][subRes.columns[0]];
+      if (typeof val === 'string' && /^\d{1,2}-[A-Za-z]{3}-\d{2,4}(?:\s+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?)?$/.test(val.trim())) {
+        const parsedD = this.parseOracleDate(val);
+        if (parsedD) {
+          return meta(val, true, parsedD, this.hasTimeComponent(val));
+        }
+      }
+      return meta(val);
     }
 
     // 1. Top-level string concatenation (||)
@@ -6395,16 +6659,73 @@ export class OracleDatabase {
 
     const inMatch = trimmed.match(/^([\s\S]+?)\s+(NOT\s+)?IN\s*\(([\s\S]+)\)$/i);
     if (inMatch) {
-      const val = this.evaluateExpression(inMatch[1], row);
+      const lhsStr = inMatch[1].trim();
       const isNot = !!inMatch[2];
+      const valuesEqual = (a, b) => {
+        if (typeof a === 'number' && typeof b === 'number') return a === b;
+        if (String(a) === '' || String(b) === '') return String(a) === String(b);
+        return b == a;
+      };
+
+      // Pairwise / multi-column tuple IN: (col1, col2) IN ((v1, v2), ...)
+      if (lhsStr.startsWith('(') && lhsStr.endsWith(')') && this.findMatchingParen(lhsStr, 0) === lhsStr.length - 1) {
+        const lhsItems = this.splitCommaExpressions(lhsStr.slice(1, -1));
+        if (lhsItems.length > 1) {
+          const lhsVals = lhsItems.map(item => this.evaluateExpression(item, row));
+          const tupleStrs = this.splitValuesList(inMatch[3]);
+          let matchedAny = false;
+          let indeterminate = false;
+
+          for (const tStr of tupleStrs) {
+            const tTrim = tStr.trim();
+            if (!tTrim.startsWith('(') || !tTrim.endsWith(')') || this.findMatchingParen(tTrim, 0) !== tTrim.length - 1) {
+              throw new OracleError('ORA-00920', 'invalid relational operator');
+            }
+            const candItems = this.splitCommaExpressions(tTrim.slice(1, -1));
+            if (candItems.length < lhsVals.length) {
+              throw new OracleError('ORA-00947', 'not enough values');
+            }
+            if (candItems.length > lhsVals.length) {
+              throw new OracleError('ORA-00913', 'too many values');
+            }
+            const candVals = candItems.map(c => this.evaluateExpression(c, row));
+            let rowMatched = true;
+            let rowDefinitelyNotEqual = false;
+            for (let idx = 0; idx < lhsVals.length; idx++) {
+              const av = lhsVals[idx];
+              const bv = candVals[idx];
+              if (av === null || av === undefined || bv === null || bv === undefined) {
+                rowMatched = false;
+              } else if (!valuesEqual(av, bv)) {
+                rowMatched = false;
+                rowDefinitelyNotEqual = true;
+                break;
+              }
+            }
+            if (rowMatched) {
+              matchedAny = true;
+              break;
+            }
+            if (!rowDefinitelyNotEqual) {
+              indeterminate = true;
+            }
+          }
+
+          if (isNot) {
+            if (matchedAny || indeterminate) return false;
+            return true;
+          }
+          return matchedAny;
+        }
+      }
+
+      const val = this.evaluateExpression(lhsStr, row);
       if (val === null || val === undefined) return false;
       const listVals = this.splitValuesList(inMatch[3]).map(v => this.evaluateExpression(v, row));
       const hasNull = listVals.some(lv => lv === null || lv === undefined);
       const has = listVals.some(lv => {
         if (lv === null || lv === undefined) return false;
-        if (typeof val === 'number' && typeof lv === 'number') return val === lv;
-        if (String(val) === '' || String(lv) === '') return String(val) === String(lv);
-        return lv == val;
+        return valuesEqual(val, lv);
       });
       if (isNot) {
         if (hasNull && !has) return false;
