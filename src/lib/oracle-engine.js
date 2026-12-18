@@ -6189,7 +6189,12 @@ export class OracleDatabase {
           continue;
         }
 
-        if (/^(AND|OR|NOT|LIKE|IN|IS|BETWEEN|ESCAPE|CASE|WHEN|THEN|ELSE|END|DISTINCT|DESTINCT|ALL)$/i.test(word)) {
+        if (word.toUpperCase() === 'CASE') {
+          if (tokens.length > 0 && tokens[tokens.length - 1] === 'TERM') {
+            return true;
+          }
+          tokens.push('OP');
+        } else if (/^(AND|OR|NOT|LIKE|IN|IS|BETWEEN|ESCAPE|WHEN|THEN|ELSE|END|DISTINCT|DESTINCT|ALL)$/i.test(word)) {
           tokens.push('OP');
         } else {
           tokens.push('TERM');

@@ -2329,6 +2329,15 @@ assertTest("Recursive PL/SQL functions (factorial, fibonacci) work with depth li
   recFnRes[4].type === 'ERROR' && recFnRes[4].error.code === 'ORA-00036'
 );
 
+const missingCommaCase = db.executeScript("SELECT name, marks CASE WHEN marks >=65 THEN 'PASS' ELSE 'Fail' END AS result FROM Fn_Student;")[0];
+const validCommaCase = db.executeScript("SELECT name, marks, CASE WHEN marks >=65 THEN 'PASS' ELSE 'Fail' END AS result FROM Fn_Student ORDER BY id;")[0];
+const simpleCaseOk = db.executeScript("SELECT name, CASE marks WHEN 90 THEN 'Top' ELSE 'Other' END AS tag FROM Fn_Student ORDER BY id;")[0];
+assertTest("Missing comma before CASE throws ORA-00923 while comma-separated searched & simple CASE succeed",
+  missingCommaCase.type === 'ERROR' && missingCommaCase.error.code === 'ORA-00923' &&
+  validCommaCase.type === 'SELECT' && validCommaCase.rows[0].RESULT === 'PASS' && validCommaCase.rows[1].RESULT === 'Fail' &&
+  simpleCaseOk.type === 'SELECT' && simpleCaseOk.rows[0].TAG === 'Top' && simpleCaseOk.rows[1].TAG === 'Other'
+);
+
 db.executeScript("DROP TABLE Fn_Student; DROP TABLE Fn_Course;");
 
 
