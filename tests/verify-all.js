@@ -2135,6 +2135,202 @@ assertTest("WITH CTEs, CTE JOINs, and recursive WITH CTEs (plus cycle guard ORA-
 
 db.executeScript("DROP TABLE Student; DROP TABLE Course;");
 
+// ============================================================================
+// SECTION 37: PL/SQL STORED FUNCTIONS (CREATE OR REPLACE FUNCTION, DROP FUNCTION)
+// ============================================================================
+console.log('\n--- Section 37: PL/SQL Stored Functions ---');
+
+const fnCreateRes = db.executeScript(`
+CREATE TABLE Fn_Course (course_id NUMBER PRIMARY KEY, subject VARCHAR2(15), fee NUMBER);
+CREATE TABLE Fn_Student (id NUMBER PRIMARY KEY, name VARCHAR2(15), marks NUMBER);
+INSERT INTO Fn_Course VALUES (101, 'sci', 4700.98);
+INSERT INTO Fn_Course VALUES (102, 'eng', 4800.83);
+INSERT INTO Fn_Student VALUES (1, 'Rohan', 90);
+INSERT INTO Fn_Student VALUES (2, 'Aman', 60);
+INSERT INTO Fn_Student VALUES (3, 'Arjun', NULL);
+
+CREATE OR REPLACE FUNCTION add_tax (p_fee IN NUMBER) 
+RETURN NUMBER 
+IS
+BEGIN
+    RETURN ROUND(p_fee * 1.18, 2);
+END;
+
+CREATE OR REPLACE FUNCTION check_result (p_marks IN NUMBER) 
+RETURN VARCHAR2 
+IS
+BEGIN
+    IF p_marks >= 65 THEN
+        RETURN 'Pass';
+    ELSE
+        RETURN 'Fail';
+    END IF;
+END;
+`);
+
+const fnTaxSelect = db.executeScript("SELECT subject, fee, add_tax(fee) AS taxed FROM Fn_Course ORDER BY course_id;")[0];
+const fnNamedArg = db.executeScript("SELECT add_tax(p_fee => 100) AS named_t, add_tax(NULL) AS null_t FROM DUAL;")[0];
+const fnResultSelect = db.executeScript("SELECT name, marks, check_result(marks) AS res FROM Fn_Student ORDER BY id;")[0];
+const fnWhereSelect = db.executeScript("SELECT name FROM Fn_Student WHERE check_result(marks) = 'Pass';")[0];
+
+assertTest("CREATE OR REPLACE FUNCTION add_tax & check_result work in SELECT, WHERE, named args, and NULL semantics",
+  fnCreateRes[7].type === 'DDL' && fnCreateRes[7].message === 'Function created.' &&
+  fnCreateRes[8].type === 'DDL' && fnCreateRes[8].message === 'Function created.' &&
+  fnTaxSelect.type === 'SELECT' && fnTaxSelect.rows[0].TAXED === 5547.16 && fnTaxSelect.rows[1].TAXED === 5664.98 &&
+  fnNamedArg.type === 'SELECT' && fnNamedArg.rows[0].NAMED_T === 118 && fnNamedArg.rows[0].NULL_T === null &&
+  fnResultSelect.type === 'SELECT' &&
+  fnResultSelect.rows[0].RES === 'Pass' && fnResultSelect.rows[1].RES === 'Fail' && fnResultSelect.rows[2].RES === 'Fail' &&
+  fnWhereSelect.type === 'SELECT' && fnWhereSelect.rows.length === 1 && fnWhereSelect.rows[0].NAME === 'Rohan'
+);
+
+const fnAdvCreate = db.executeScript(`
+CREATE FUNCTION get_pi RETURN NUMBER DETERMINISTIC IS
+  c_pi CONSTANT NUMBER := 3.14;
+BEGIN
+  RETURN c_pi;
+END get_pi;
+/
+
+CREATE OR REPLACE FUNCTION grade_band (
+  p_marks IN NUMBER DEFAULT 0,
+  p_bonus IN NUMBER DEFAULT 5
+) RETURN VARCHAR2 AS
+  v_total NUMBER := 0;
+BEGIN
+  v_total := p_marks + p_bonus;
+  IF v_total >= 90 THEN
+    RETURN 'A';
+  ELSIF v_total >= 70 THEN
+    RETURN 'B';
+  ELSE
+    RETURN 'C';
+  END IF;
+END grade_band;
+/
+
+CREATE OR REPLACE FUNCTION sum_n (p_n IN NUMBER) RETURN NUMBER IS
+  v_sum NUMBER := 0;
+BEGIN
+  FOR i IN 1..p_n LOOP
+    v_sum := v_sum + i;
+  END LOOP;
+  RETURN v_sum;
+END;
+/
+
+CREATE OR REPLACE FUNCTION lookup_name (p_id IN NUMBER) RETURN VARCHAR2 IS
+  v_name VARCHAR2(30);
+BEGIN
+  SELECT name INTO v_name FROM Fn_Student WHERE id = p_id;
+  RETURN v_name;
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    RETURN 'UNKNOWN';
+END;
+/
+`);
+
+const fnPiCall = db.executeScript("SELECT get_pi AS p1, get_pi() AS p2 FROM DUAL;")[0];
+const fnGradeCall = db.executeScript("SELECT grade_band() AS g0, grade_band(86) AS g1, sum_n(5) AS s5, lookup_name(1) AS n1, lookup_name(999) AS n2 FROM DUAL;")[0];
+const fnDictObj = db.executeScript("SELECT object_name, object_type FROM user_objects WHERE object_type = 'FUNCTION' ORDER BY object_name;")[0];
+const fnDictSrc = db.executeScript("SELECT line, text FROM user_source WHERE name = 'GET_PI' ORDER BY line;")[0];
+
+assertTest("Slash '/' separator, zero-arg calls, DEFAULT params, FOR LOOP, CONSTANT, SELECT INTO + EXCEPTION, and USER_OBJECTS/USER_SOURCE work",
+  fnAdvCreate.every(r => r.type === 'DDL') &&
+  fnPiCall.rows[0].P1 === 3.14 && fnPiCall.rows[0].P2 === 3.14 &&
+  fnGradeCall.rows[0].G0 === 'C' && fnGradeCall.rows[0].G1 === 'A' &&
+  fnGradeCall.rows[0].S5 === 15 && fnGradeCall.rows[0].N1 === 'Rohan' && fnGradeCall.rows[0].N2 === 'UNKNOWN' &&
+  fnDictObj.rows.length === 6 &&
+  fnDictSrc.rows.length >= 4 && fnDictSrc.rows[0].LINE === 1
+);
+
+// Strict Oracle compile & runtime error rules
+const errEmptyParen = db.executeScript("CREATE FUNCTION bad_fn() RETURN NUMBER IS BEGIN RETURN 1; END;")[0];
+const errParamSize = db.executeScript("CREATE FUNCTION bad_sz (x VARCHAR2(10)) RETURN NUMBER IS BEGIN RETURN 1; END;")[0];
+const errRetSize = db.executeScript("CREATE FUNCTION bad_rsz (x NUMBER) RETURN VARCHAR2(10) IS BEGIN RETURN 'A'; END;")[0];
+const errEndMismatch = db.executeScript("CREATE FUNCTION good_hd RETURN NUMBER IS BEGIN RETURN 1; END wrong_nm;")[0];
+const errDupCreate = db.executeScript("CREATE FUNCTION add_tax (x NUMBER) RETURN NUMBER IS BEGIN RETURN x; END;")[0];
+const errOutInSql = db.executeScript("CREATE FUNCTION out_fn (x OUT NUMBER) RETURN NUMBER IS BEGIN RETURN 1; END; SELECT out_fn(1) FROM DUAL;");
+const errWrongArgs = db.executeScript("SELECT add_tax(1, 2) FROM DUAL;")[0];
+const errNoRet = db.executeScript("CREATE FUNCTION no_ret (x NUMBER) RETURN NUMBER IS BEGIN IF x > 10 THEN RETURN 1; END IF; END; SELECT no_ret(5) FROM DUAL;");
+const errEqAssign = db.executeScript("CREATE FUNCTION bad_assg (x NUMBER) RETURN NUMBER IS y NUMBER; BEGIN y = x; RETURN y; END;")[0];
+const errAssignIn = db.executeScript("CREATE FUNCTION bad_in (x IN NUMBER) RETURN NUMBER IS BEGIN x := 5; RETURN x; END; SELECT bad_in(1) FROM DUAL;");
+
+assertTest("Strict Oracle PLS/ORA compile and runtime errors match real Oracle rules",
+  errEmptyParen.type === 'ERROR' && errEmptyParen.error.code === 'PLS-00103' &&
+  errParamSize.type === 'ERROR' && errParamSize.error.code === 'PLS-00103' &&
+  errRetSize.type === 'ERROR' && errRetSize.error.code === 'PLS-00103' &&
+  errEndMismatch.type === 'ERROR' && errEndMismatch.error.code === 'PLS-00113' &&
+  errDupCreate.type === 'ERROR' && errDupCreate.error.code === 'ORA-00955' &&
+  errOutInSql[0].type === 'DDL' && errOutInSql[1].type === 'ERROR' && errOutInSql[1].error.code === 'ORA-06572' &&
+  errWrongArgs.type === 'ERROR' && errWrongArgs.error.code === 'ORA-06553' &&
+  errNoRet[0].type === 'DDL' && errNoRet[1].type === 'ERROR' && errNoRet[1].error.code === 'ORA-06503' &&
+  errEqAssign.type === 'ERROR' && errEqAssign.error.code === 'PLS-00103' &&
+  errAssignIn[0].type === 'DDL' && errAssignIn[1].type === 'ERROR' && errAssignIn[1].error.code === 'PLS-00363'
+);
+
+const dropFns = db.executeScript(`
+  DROP FUNCTION add_tax;
+  DROP FUNCTION check_result;
+  DROP FUNCTION get_pi;
+  DROP FUNCTION grade_band;
+  DROP FUNCTION sum_n;
+  DROP FUNCTION lookup_name;
+  DROP FUNCTION out_fn;
+  DROP FUNCTION no_ret;
+  DROP FUNCTION bad_in;
+`);
+const dropMissingFn = db.executeScript("DROP FUNCTION does_not_exist;")[0];
+const callDroppedFn = db.executeScript("SELECT add_tax(100) FROM DUAL;")[0];
+
+assertTest("DROP FUNCTION removes functions cleanly and errors with ORA-04043 / ORA-00904 after drop",
+  dropFns.every(r => r.type === 'DDL' && r.message === 'Function dropped.') &&
+  dropMissingFn.type === 'ERROR' && dropMissingFn.error.code === 'ORA-04043' &&
+  callDroppedFn.type === 'ERROR' && callDroppedFn.error.code === 'ORA-00904'
+);
+
+const recFnRes = db.executeScript(`
+CREATE OR REPLACE FUNCTION factorial (p_n IN NUMBER) RETURN NUMBER IS
+BEGIN
+  IF p_n <= 1 THEN
+    RETURN 1;
+  ELSE
+    RETURN p_n * factorial(p_n - 1);
+  END IF;
+END;
+/
+
+CREATE OR REPLACE FUNCTION fib (p_n IN NUMBER) RETURN NUMBER IS
+BEGIN
+  IF p_n <= 1 THEN
+    RETURN p_n;
+  END IF;
+  RETURN fib(p_n - 1) + fib(p_n - 2);
+END;
+/
+
+CREATE OR REPLACE FUNCTION inf_rec (p_n IN NUMBER) RETURN NUMBER IS
+BEGIN
+  RETURN inf_rec(p_n + 1);
+END;
+/
+
+SELECT factorial(5) AS f5, factorial(0) AS f0, fib(7) AS fib7 FROM DUAL;
+SELECT inf_rec(1) FROM DUAL;
+DROP FUNCTION factorial;
+DROP FUNCTION fib;
+DROP FUNCTION inf_rec;
+`);
+
+assertTest("Recursive PL/SQL functions (factorial, fibonacci) work with depth limit guard ORA-00036",
+  recFnRes[0].type === 'DDL' && recFnRes[1].type === 'DDL' && recFnRes[2].type === 'DDL' &&
+  recFnRes[3].type === 'SELECT' &&
+  recFnRes[3].rows[0].F5 === 120 && recFnRes[3].rows[0].F0 === 1 && recFnRes[3].rows[0].FIB7 === 13 &&
+  recFnRes[4].type === 'ERROR' && recFnRes[4].error.code === 'ORA-00036'
+);
+
+db.executeScript("DROP TABLE Fn_Student; DROP TABLE Fn_Course;");
+
 
 console.log('==============================================');
 console.log(`  Tests Passed: ${passedCount} / ${totalCount}`);

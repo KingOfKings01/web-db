@@ -124,6 +124,7 @@ const DEFAULT_DATABASES = {
     tables: JSON.parse(JSON.stringify(DEFAULT_DATABASE.tables)),
     views: {},
     indexes: {},
+    functions: {},
     connected: true
   },
   'ORACLE26': {
@@ -135,6 +136,7 @@ const DEFAULT_DATABASES = {
     },
     views: {},
     indexes: {},
+    functions: {},
     connected: false
   }
 };
@@ -142,6 +144,7 @@ const DEFAULT_DATABASES = {
 DEFAULT_DATABASE.databases = DEFAULT_DATABASES;
 DEFAULT_DATABASE.activeDatabase = 'SQL_CLASS';
 DEFAULT_DATABASE.indexes = {};
+DEFAULT_DATABASE.functions = {};
 
 export class OracleError extends Error {
   constructor(code, message, line = null) {
@@ -187,6 +190,7 @@ export class OracleDatabase {
     this.committedDbSnapshot = JSON.stringify(this.db);
     this.savepoints = [];
     this._cteScopes = [];
+    this._plsqlCallDepth = 0;
   }
 
   commitTransactionState() {
@@ -223,6 +227,7 @@ export class OracleDatabase {
             if (!parsed.userRoles) parsed.userRoles = JSON.parse(JSON.stringify(DEFAULT_DATABASE.userRoles));
             if (!parsed.tabPrivileges) parsed.tabPrivileges = {};
             if (!parsed.indexes) parsed.indexes = {};
+            if (!parsed.functions) parsed.functions = {};
 
             if (!parsed.databases) {
               parsed.databases = JSON.parse(JSON.stringify(DEFAULT_DATABASES));
@@ -235,6 +240,7 @@ export class OracleDatabase {
             }
             for (const dbKey of Object.keys(parsed.databases || {})) {
               if (!parsed.databases[dbKey].indexes) parsed.databases[dbKey].indexes = {};
+              if (!parsed.databases[dbKey].functions) parsed.databases[dbKey].functions = {};
             }
             if (!parsed.activeDatabase) {
               parsed.activeDatabase = 'SQL_CLASS';
@@ -282,9 +288,15 @@ export class OracleDatabase {
     if (!this.db.indexes) {
       this.db.indexes = {};
     }
+    if (!this.db.functions) {
+      this.db.functions = {};
+    }
     for (const dbKey of Object.keys(this.db.databases || {})) {
       if (!this.db.databases[dbKey].indexes) {
         this.db.databases[dbKey].indexes = {};
+      }
+      if (!this.db.databases[dbKey].functions) {
+        this.db.databases[dbKey].functions = {};
       }
     }
   }
@@ -321,6 +333,8 @@ export class OracleDatabase {
         DUAL: JSON.parse(JSON.stringify(DEFAULT_DATABASE.tables.DUAL))
       },
       views: {},
+      indexes: {},
+      functions: {},
       connected: false
     };
 
@@ -730,6 +744,26 @@ export class OracleDatabase {
     return this.db.indexes;
   }
 
+  getFunctions() {
+    this.ensureDatabases();
+    const active = (this.db.activeDatabase || 'SQL_CLASS').toUpperCase();
+    if (this.db.databases && this.db.databases[active]) {
+      if (!this.db.databases[active].functions) {
+        this.db.databases[active].functions = {};
+      }
+      return this.db.databases[active].functions;
+    }
+    if (!this.db.functions) {
+      this.db.functions = {};
+    }
+    return this.db.functions;
+  }
+
+  getFunction(name) {
+    if (!name) return null;
+    return this.getFunctions()[name.toUpperCase()] || null;
+  }
+
   getTable(name) {
     if (!name) return null;
     const upper = name.toUpperCase();
@@ -1050,6 +1084,78 @@ export class OracleDatabase {
           { name: 'COLUMN_POSITION', type: 'NUMBER', isPk: false, nullable: false },
           { name: 'COLUMN_LENGTH', type: 'NUMBER', isPk: false, nullable: true },
           { name: 'DESCEND', type: 'VARCHAR2(4)', isPk: false, nullable: true }
+        ],
+        rows
+      };
+    }
+
+    if (upper === 'USER_OBJECTS' || upper === 'ALL_OBJECTS') {
+      const rows = [];
+      const createdDate = this.formatSysdate();
+      for (const tblName of Object.keys(this.getTables())) {
+        if (tblName === 'DUAL') continue;
+        rows.push({ OBJECT_NAME: tblName, OBJECT_TYPE: 'TABLE', STATUS: 'VALID', CREATED: createdDate });
+      }
+      for (const viewName of Object.keys(this.getViews())) {
+        rows.push({ OBJECT_NAME: viewName, OBJECT_TYPE: 'VIEW', STATUS: 'VALID', CREATED: createdDate });
+      }
+      for (const idxName of Object.keys(this.getIndexes())) {
+        rows.push({ OBJECT_NAME: idxName, OBJECT_TYPE: 'INDEX', STATUS: 'VALID', CREATED: createdDate });
+      }
+      for (const fnObj of Object.values(this.getFunctions())) {
+        rows.push({ OBJECT_NAME: fnObj.name, OBJECT_TYPE: 'FUNCTION', STATUS: 'VALID', CREATED: fnObj.created || createdDate });
+      }
+      return {
+        name: upper,
+        columns: [
+          { name: 'OBJECT_NAME', type: 'VARCHAR2(128)', isPk: false, nullable: false },
+          { name: 'OBJECT_TYPE', type: 'VARCHAR2(23)', isPk: false, nullable: false },
+          { name: 'STATUS', type: 'VARCHAR2(7)', isPk: false, nullable: true },
+          { name: 'CREATED', type: 'VARCHAR2(30)', isPk: false, nullable: true }
+        ],
+        rows
+      };
+    }
+
+    if (upper === 'USER_PROCEDURES' || upper === 'ALL_PROCEDURES') {
+      const rows = Object.values(this.getFunctions()).map(fn => ({
+        OBJECT_NAME: fn.name,
+        PROCEDURE_NAME: null,
+        OBJECT_TYPE: 'FUNCTION',
+        DETERMINISTIC: fn.deterministic ? 'YES' : 'NO'
+      }));
+      return {
+        name: upper,
+        columns: [
+          { name: 'OBJECT_NAME', type: 'VARCHAR2(128)', isPk: false, nullable: false },
+          { name: 'PROCEDURE_NAME', type: 'VARCHAR2(128)', isPk: false, nullable: true },
+          { name: 'OBJECT_TYPE', type: 'VARCHAR2(13)', isPk: false, nullable: true },
+          { name: 'DETERMINISTIC', type: 'VARCHAR2(3)', isPk: false, nullable: true }
+        ],
+        rows
+      };
+    }
+
+    if (upper === 'USER_SOURCE' || upper === 'ALL_SOURCE') {
+      const rows = [];
+      for (const fn of Object.values(this.getFunctions())) {
+        const srcLines = String(fn.source || '').split(/\r?\n/);
+        srcLines.forEach((lineText, idx) => {
+          rows.push({
+            NAME: fn.name,
+            TYPE: 'FUNCTION',
+            LINE: idx + 1,
+            TEXT: lineText
+          });
+        });
+      }
+      return {
+        name: upper,
+        columns: [
+          { name: 'NAME', type: 'VARCHAR2(128)', isPk: false, nullable: false },
+          { name: 'TYPE', type: 'VARCHAR2(12)', isPk: false, nullable: false },
+          { name: 'LINE', type: 'NUMBER', isPk: false, nullable: false },
+          { name: 'TEXT', type: 'VARCHAR2(4000)', isPk: false, nullable: true }
         ],
         rows
       };
@@ -1664,26 +1770,142 @@ export class OracleDatabase {
     const lines = sqlScript.split(/\r?\n/);
     const standaloneCmd = /^\s*(?:CONN|CONNECT|DISCONNECT|EXIT|QUIT|SHOW|DESC|DESCRIBE)\b/i;
     let buffer = [];
+    let inPlSql = false;
+    let plSqlHasBegin = false;
+    let plSqlStack = [];
+    let plSqlJustClosed = false;
+    let inBlockComment = false;
+
+    const stripCommentsAndCheckSlash = (rawLine) => {
+      let out = '';
+      let inS = false;
+      let inD = false;
+      for (let i = 0; i < rawLine.length; i++) {
+        const ch = rawLine[i];
+        if (inBlockComment) {
+          if (ch === '*' && rawLine[i + 1] === '/') {
+            inBlockComment = false;
+            i++;
+          }
+          continue;
+        }
+        if (ch === "'" && !inD) {
+          if (inS && rawLine[i + 1] === "'") {
+            out += "''";
+            i++;
+          } else {
+            inS = !inS;
+            out += ch;
+          }
+          continue;
+        }
+        if (ch === '"' && !inS) {
+          inD = !inD;
+          out += ch;
+          continue;
+        }
+        if (!inS && !inD) {
+          if (ch === '-' && rawLine[i + 1] === '-') break;
+          if (ch === '/' && rawLine[i + 1] === '*') {
+            inBlockComment = true;
+            i++;
+            continue;
+          }
+        }
+        out += ch;
+      }
+      return out;
+    };
+
+    const advancePlSqlStack = (fragment) => {
+      let inS = false;
+      let inD = false;
+      const words = [];
+      for (let i = 0; i < fragment.length; i++) {
+        const ch = fragment[i];
+        if (ch === "'" && !inD) {
+          if (inS && fragment[i + 1] === "'") i++;
+          else inS = !inS;
+          continue;
+        }
+        if (ch === '"' && !inS) {
+          inD = !inD;
+          continue;
+        }
+        if (inS || inD) continue;
+        if (/[a-zA-Z_]/.test(ch)) {
+          const prevCh = i > 0 ? fragment[i - 1] : '';
+          const m = fragment.slice(i).match(/^[a-zA-Z_][a-zA-Z0-9_$#]*/);
+          if (m) {
+            if (prevCh !== '.') {
+              words.push(m[0].toUpperCase());
+            }
+            i += m[0].length - 1;
+          }
+        }
+      }
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        if (word === 'BEGIN') {
+          plSqlStack.push('BEGIN');
+          plSqlHasBegin = true;
+        } else if (word === 'IF') {
+          plSqlStack.push('IF');
+        } else if (word === 'LOOP') {
+          plSqlStack.push('LOOP');
+        } else if (word === 'CASE') {
+          plSqlStack.push('CASE');
+        } else if (word === 'END') {
+          const nextW = words[w + 1];
+          if (nextW === 'IF' || nextW === 'LOOP' || nextW === 'CASE') {
+            if (plSqlStack[plSqlStack.length - 1] === nextW) plSqlStack.pop();
+            w++;
+          } else if (plSqlStack.length > 0) {
+            plSqlStack.pop();
+          }
+        }
+      }
+    };
+
+    const flushBuffer = (preserveNewlines = false) => {
+      if (buffer.length === 0) return;
+      const joined = buffer.join(preserveNewlines ? '\n' : ' ').trim();
+      if (joined) {
+        const clean = (!preserveNewlines && joined.endsWith(';')) ? joined.slice(0, -1).trim() : joined;
+        if (clean) statements.push(clean);
+      }
+      buffer = [];
+      inPlSql = false;
+      plSqlHasBegin = false;
+      plSqlStack = [];
+    };
 
     for (let idx = 0; idx < lines.length; idx++) {
-      let line = lines[idx];
-      // strip inline comment
-      const commentIdx = line.indexOf('--');
-      if (commentIdx !== -1) {
-        line = line.slice(0, commentIdx);
-      }
+      const line = stripCommentsAndCheckSlash(lines[idx]);
       const trimmed = line.trim();
       if (!trimmed) continue;
 
-      if (standaloneCmd.test(trimmed)) {
-        if (buffer.length > 0) {
-          const bStr = buffer.join(' ').trim();
-          if (bStr) {
-            const clean = bStr.endsWith(';') ? bStr.slice(0, -1).trim() : bStr;
-            if (clean) statements.push(clean);
-          }
-          buffer = [];
+      if (trimmed === '/') {
+        if (inPlSql) {
+          flushBuffer(true);
+          plSqlJustClosed = true;
+          continue;
         }
+        if (plSqlJustClosed && buffer.length === 0) {
+          plSqlJustClosed = false;
+          continue;
+        }
+      }
+      plSqlJustClosed = false;
+
+      if (!inPlSql && buffer.length === 0 && /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(trimmed)) {
+        inPlSql = true;
+        plSqlHasBegin = false;
+        plSqlStack = [];
+      }
+
+      if (!inPlSql && standaloneCmd.test(trimmed)) {
+        flushBuffer(false);
         const cleanCmd = trimmed.endsWith(';') ? trimmed.slice(0, -1).trim() : trimmed;
         statements.push(cleanCmd);
         continue;
@@ -1691,6 +1913,7 @@ export class OracleDatabase {
 
       // Check for semicolons inside the line, handling quotes
       let current = '';
+      let scannedLen = 0;
       let inSingle = false;
       let inDouble = false;
 
@@ -1700,28 +1923,43 @@ export class OracleDatabase {
         else if (char === '"' && !inSingle) inDouble = !inDouble;
 
         if (char === ';' && !inSingle && !inDouble) {
-          buffer.push(current);
-          const fullStmt = buffer.join(' ').trim();
-          if (fullStmt) statements.push(fullStmt);
-          buffer = [];
-          current = '';
+          if (inPlSql) {
+            advancePlSqlStack(current.slice(scannedLen));
+            current += char;
+            scannedLen = current.length;
+            if (plSqlHasBegin && plSqlStack.length === 0) {
+              buffer.push(current);
+              flushBuffer(true);
+              plSqlJustClosed = true;
+              current = '';
+              scannedLen = 0;
+            }
+          } else {
+            buffer.push(current);
+            flushBuffer(false);
+            current = '';
+            scannedLen = 0;
+            if (/^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(line.slice(c + 1))) {
+              inPlSql = true;
+              plSqlHasBegin = false;
+              plSqlStack = [];
+            }
+          }
         } else {
           current += char;
         }
       }
       if (current.trim()) {
-        buffer.push(current.trim());
+        if (inPlSql) {
+          advancePlSqlStack(current.slice(scannedLen));
+          buffer.push(current.trimEnd());
+        } else {
+          buffer.push(current.trim());
+        }
       }
     }
 
-    if (buffer.length > 0) {
-      const remaining = buffer.join(' ').trim();
-      if (remaining) {
-        const clean = remaining.endsWith(';') ? remaining.slice(0, -1).trim() : remaining;
-        if (clean) statements.push(clean);
-      }
-    }
-
+    flushBuffer(inPlSql);
     return statements;
   }
 
@@ -1998,6 +2236,11 @@ export class OracleDatabase {
         command: sql,
         message: `Database '${dbName.toUpperCase()}' created.`
       };
+    }
+
+    // CREATE [OR REPLACE] FUNCTION
+    if (/^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(sql.trim())) {
+      return this.execCreateFunction(sql);
     }
 
     // CREATE [UNIQUE] INDEX
@@ -2352,6 +2595,836 @@ export class OracleDatabase {
     };
   }
 
+  execCreateFunction(sql) {
+    const rawClean = sql.trim().replace(/;+\s*$/, '').trim();
+    const headMatch = rawClean.match(
+      /^CREATE\s+(OR\s+REPLACE\s+)?FUNCTION\s+(?:(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_$#]*))\.)?(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_$#]*))\s*([\s\S]*)$/i
+    );
+    if (!headMatch) {
+      throw new OracleError('PLS-00103', 'Encountered invalid FUNCTION header');
+    }
+
+    const orReplace = Boolean(headMatch[1]);
+    const funcName = (headMatch[4] || headMatch[5]).toUpperCase();
+    let rest = headMatch[6].trim();
+
+    if (ORACLE_RESERVED_WORDS.has(funcName)) {
+      throw new OracleError('PLS-00103', `Encountered the symbol "${funcName}" when expecting an identifier`);
+    }
+
+    const tables = this.getTables();
+    const views = this.getViews();
+    const funcs = this.getFunctions();
+
+    if (tables[funcName] || views[funcName]) {
+      throw new OracleError('ORA-00955', 'name is already used by an existing object');
+    }
+    if (!orReplace && funcs[funcName]) {
+      throw new OracleError('ORA-00955', 'name is already used by an existing object');
+    }
+
+    // Parse optional parameter list (Oracle forbids empty "()")
+    const params = [];
+    if (rest.startsWith('(')) {
+      const closeIdx = this.findMatchingParen(rest, 0);
+      if (closeIdx === -1) {
+        throw new OracleError('PLS-00103', 'Encountered the symbol "EOF" when expecting ")"');
+      }
+      const paramsBody = rest.slice(1, closeIdx).trim();
+      if (!paramsBody) {
+        throw new OracleError('PLS-00103', 'Encountered the symbol ")" when expecting an identifier');
+      }
+      const seenParams = new Set();
+      for (const rawParam of this.splitCommaExpressions(paramsBody)) {
+        const pTrim = rawParam.trim();
+        const pm = pTrim.match(
+          /^(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_$#]*))\s+(?:(IN\s+OUT|IN|OUT)\s+)?([a-zA-Z_][a-zA-Z0-9_$#.]*(?:\s*%TYPE|\s+WITH(?:\s+LOCAL)?\s+TIME\s+ZONE)?)(\s*\([^)]*\))?(?:\s*(?::=|DEFAULT)\s*([\s\S]+))?$/i
+        );
+        if (!pm) {
+          throw new OracleError('PLS-00103', `Invalid parameter declaration '${pTrim}'`);
+        }
+        const pName = (pm[1] || pm[2]).toUpperCase();
+        if (seenParams.has(pName)) {
+          throw new OracleError('PLS-00410', 'duplicate fields in RECORD,TABLE or argument list are not permitted');
+        }
+        seenParams.add(pName);
+
+        const mode = pm[3] ? pm[3].toUpperCase().replace(/\s+/g, ' ') : 'IN';
+        if (pm[5]) {
+          throw new OracleError('PLS-00103', 'Encountered the symbol "(" when expecting one of the following: := . ) , @ % default');
+        }
+        const pType = pm[4].toUpperCase().replace(/\s+/g, ' ');
+        const defaultExpr = pm[6] ? pm[6].trim() : null;
+        if (defaultExpr && mode !== 'IN') {
+          throw new OracleError('PLS-00230', 'OUT and IN OUT formal parameters may not have default expressions');
+        }
+        params.push({ name: pName, mode, type: pType, defaultExpr });
+      }
+      rest = rest.slice(closeIdx + 1).trim();
+    }
+
+    // Parse RETURN <datatype>
+    const retMatch = rest.match(
+      /^RETURN\s+([a-zA-Z_][a-zA-Z0-9_$#.]*(?:\s*%TYPE|\s+WITH(?:\s+LOCAL)?\s+TIME\s+ZONE)?)(\s*\([^)]*\))?\s*([\s\S]*)$/i
+    );
+    if (!retMatch) {
+      throw new OracleError('PLS-00103', 'Expected RETURN datatype clause in FUNCTION header');
+    }
+    if (retMatch[2]) {
+      throw new OracleError('PLS-00103', 'Encountered the symbol "(" when expecting one of the following: . @ % ; is authid');
+    }
+    const returnType = retMatch[1].toUpperCase().replace(/\s+/g, ' ');
+    rest = retMatch[3].trim();
+
+    let deterministic = false;
+    while (rest.length > 0) {
+      const optMatch = rest.match(/^(DETERMINISTIC|PIPELINED|PARALLEL_ENABLE|RESULT_CACHE)\b\s*/i);
+      if (!optMatch) break;
+      if (optMatch[1].toUpperCase() === 'DETERMINISTIC') deterministic = true;
+      rest = rest.slice(optMatch[0].length).trim();
+    }
+
+    const isAsMatch = rest.match(/^(?:IS|AS)\b\s*([\s\S]*)$/i);
+    if (!isAsMatch) {
+      throw new OracleError('PLS-00103', 'Expected IS or AS in FUNCTION definition');
+    }
+    const bodyText = isAsMatch[1].trim();
+    const beginIdx = this.findTopLevelKeywordIndex(bodyText, /^BEGIN\b/i);
+    if (beginIdx === -1) {
+      throw new OracleError('PLS-00103', 'Expected BEGIN block in FUNCTION body');
+    }
+
+    const declsStr = bodyText.slice(0, beginIdx).trim();
+    const execSource = bodyText.slice(beginIdx).trim();
+    const decls = this.parsePlSqlDeclarations(declsStr);
+    const compiledBlock = this.parsePlSqlCompiledBlock(execSource, funcName);
+
+    funcs[funcName] = {
+      name: funcName,
+      params,
+      returnType,
+      deterministic,
+      decls,
+      ast: compiledBlock,
+      source: rawClean,
+      created: this.formatSysdate()
+    };
+    if (this.db.functions) {
+      this.db.functions[funcName] = funcs[funcName];
+    }
+
+    this.notifyChange();
+    return {
+      type: 'DDL',
+      command: sql,
+      message: 'Function created.'
+    };
+  }
+
+  parsePlSqlDeclarations(declsStr) {
+    const decls = [];
+    if (!declsStr) return decls;
+
+    // Split declarations by top-level semicolons
+    const segments = [];
+    let cur = '';
+    let depth = 0;
+    let inS = false;
+    let inD = false;
+    for (let i = 0; i < declsStr.length; i++) {
+      const ch = declsStr[i];
+      if (ch === "'" && !inD) {
+        if (inS && declsStr[i + 1] === "'") { cur += "''"; i++; }
+        else { inS = !inS; cur += ch; }
+        continue;
+      }
+      if (ch === '"' && !inS) { inD = !inD; cur += ch; continue; }
+      if (!inS && !inD) {
+        if (ch === '(') depth++;
+        else if (ch === ')' && depth > 0) depth--;
+        else if (ch === ';' && depth === 0) {
+          if (cur.trim()) segments.push(cur.trim());
+          cur = '';
+          continue;
+        }
+      }
+      cur += ch;
+    }
+    if (cur.trim()) {
+      throw new OracleError('PLS-00103', 'Missing ";" in declaration section');
+    }
+
+    for (const seg of segments) {
+      const m = seg.match(
+        /^(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_$#]*))\s+(?:(CONSTANT)\s+)?([a-zA-Z_][a-zA-Z0-9_$#.]*(?:\s*\([^)]*\))?(?:\s*%TYPE|\s+WITH(?:\s+LOCAL)?\s+TIME\s+ZONE)?)(?:\s+(NOT\s+NULL))?(?:\s*(?::=|DEFAULT)\s*([\s\S]+))?$/i
+      );
+      if (!m) {
+        throw new OracleError('PLS-00103', `Invalid variable declaration '${seg}'`);
+      }
+      const name = (m[1] || m[2]).toUpperCase();
+      const isConstant = Boolean(m[3]);
+      const type = m[4].toUpperCase().replace(/\s+/g, ' ');
+      const notNull = Boolean(m[5]);
+      const defaultExpr = m[6] ? m[6].trim() : null;
+      if (isConstant && !defaultExpr) {
+        throw new OracleError('PLS-00322', `declaration of a constant '${name}' must contain an initialization assignment`);
+      }
+      if (notNull && !defaultExpr) {
+        throw new OracleError('PLS-00218', `a variable declared NOT NULL must have an initialization assignment`);
+      }
+      decls.push({ name, isConstant, type, notNull, defaultExpr });
+    }
+    return decls;
+  }
+
+  tokenizePlSql(source) {
+    const tokens = [];
+    let i = 0;
+    const len = source.length;
+    while (i < len) {
+      if (/\s/.test(source[i])) { i++; continue; }
+
+      if (source[i] === "'") {
+        const start = i;
+        i++;
+        let val = '';
+        while (i < len) {
+          if (source[i] === "'") {
+            if (source[i + 1] === "'") { val += "'"; i += 2; continue; }
+            i++;
+            break;
+          }
+          val += source[i++];
+        }
+        tokens.push({ type: 'STR', raw: source.slice(start, i), val, upper: val, start, end: i });
+        continue;
+      }
+
+      if (source[i] === '"') {
+        const start = i;
+        i++;
+        let val = '';
+        while (i < len && source[i] !== '"') val += source[i++];
+        if (source[i] === '"') i++;
+        tokens.push({ type: 'IDENT_Q', raw: source.slice(start, i), val, upper: val.toUpperCase(), start, end: i });
+        continue;
+      }
+
+      const two = source.slice(i, i + 2);
+      if (two === ':=') { tokens.push({ type: 'ASSIGN', raw: ':=', upper: ':=', start: i, end: i + 2 }); i += 2; continue; }
+      if (two === '=>') { tokens.push({ type: 'ARROW', raw: '=>', upper: '=>', start: i, end: i + 2 }); i += 2; continue; }
+      if (two === '..') { tokens.push({ type: 'DOTDOT', raw: '..', upper: '..', start: i, end: i + 2 }); i += 2; continue; }
+      if (['<=', '>=', '!=', '<>', '^=', '~=', '||'].includes(two)) {
+        tokens.push({ type: 'OP', raw: two, upper: two, start: i, end: i + 2 });
+        i += 2;
+        continue;
+      }
+
+      const ch = source[i];
+      if (ch === ';') { tokens.push({ type: 'SEMI', raw: ';', upper: ';', start: i, end: i + 1 }); i++; continue; }
+      if (ch === ',') { tokens.push({ type: 'COMMA', raw: ',', upper: ',', start: i, end: i + 1 }); i++; continue; }
+      if (ch === '(') { tokens.push({ type: 'LP', raw: '(', upper: '(', start: i, end: i + 1 }); i++; continue; }
+      if (ch === ')') { tokens.push({ type: 'RP', raw: ')', upper: ')', start: i, end: i + 1 }); i++; continue; }
+      if (ch === '.') { tokens.push({ type: 'DOT', raw: '.', upper: '.', start: i, end: i + 1 }); i++; continue; }
+      if (['+', '-', '*', '/', '=', '<', '>'].includes(ch)) {
+        tokens.push({ type: 'OP', raw: ch, upper: ch, start: i, end: i + 1 });
+        i++;
+        continue;
+      }
+
+      if (/[0-9]/.test(ch)) {
+        const start = i;
+        while (i < len && /[0-9.]/.test(source[i]) && source.slice(i, i + 2) !== '..') i++;
+        const raw = source.slice(start, i);
+        tokens.push({ type: 'NUM', raw, upper: raw, start, end: i });
+        continue;
+      }
+
+      if (/[a-zA-Z_]/.test(ch)) {
+        const start = i;
+        while (i < len && /[a-zA-Z0-9_$#]/.test(source[i])) i++;
+        const raw = source.slice(start, i);
+        tokens.push({ type: 'WORD', raw, upper: raw.toUpperCase(), start, end: i });
+        continue;
+      }
+
+      throw new OracleError('PLS-00103', `Encountered the symbol "${ch}"`);
+    }
+    return tokens;
+  }
+
+  parsePlSqlCompiledBlock(execSource, funcName) {
+    const tokens = this.tokenizePlSql(execSource);
+    let pos = 0;
+
+    const peek = (offset = 0) => tokens[pos + offset] || null;
+    const consume = (expectedUpper = null) => {
+      const tok = tokens[pos];
+      if (!tok) throw new OracleError('PLS-00103', 'Encountered the symbol "end-of-file"');
+      if (expectedUpper && tok.upper !== expectedUpper) {
+        throw new OracleError('PLS-00103', `Encountered the symbol "${tok.raw}" when expecting "${expectedUpper}"`);
+      }
+      pos++;
+      return tok;
+    };
+
+    const readUntilTopKeywords = (stopSet) => {
+      let depth = 0;
+      const startTok = peek();
+      if (!startTok) throw new OracleError('PLS-00103', 'Encountered the symbol "end-of-file"');
+      let lastEnd = startTok.start;
+      while (pos < tokens.length) {
+        const tok = peek();
+        if (tok.type === 'LP') depth++;
+        else if (tok.type === 'RP') {
+          if (depth === 0 && stopSet.has('RP')) break;
+          if (depth > 0) depth--;
+        } else if (depth === 0 && stopSet.has(tok.upper)) {
+          break;
+        }
+        lastEnd = tok.end;
+        pos++;
+      }
+      return execSource.slice(startTok.start, lastEnd).trim();
+    };
+
+    const parseBlock = (isRoot) => {
+      consume('BEGIN');
+      const stmts = parseStmtList(new Set(['END', 'EXCEPTION']));
+      if (stmts.length === 0) {
+        const tok = peek();
+        throw new OracleError('PLS-00103', `Encountered the symbol "${tok ? tok.raw : 'END'}" when expecting one of the following: ( begin case declare exit for goto if loop mod null pragma raise return select update while with`);
+      }
+      const handlers = [];
+      if (peek() && peek().upper === 'EXCEPTION') {
+        consume('EXCEPTION');
+        while (peek() && peek().upper === 'WHEN') {
+          consume('WHEN');
+          const excNames = [];
+          while (peek()) {
+            const nt = consume();
+            excNames.push(nt.upper);
+            if (peek() && peek().upper === 'OR') { consume('OR'); continue; }
+            break;
+          }
+          consume('THEN');
+          const hStmts = parseStmtList(new Set(['WHEN', 'END']));
+          if (hStmts.length === 0) {
+            throw new OracleError('PLS-00103', 'Empty EXCEPTION WHEN handler');
+          }
+          handlers.push({ exceptions: excNames, stmts: hStmts });
+        }
+      }
+      consume('END');
+      if (isRoot) {
+        if (peek() && peek().type !== 'SEMI') {
+          const endId = consume();
+          if (endId.upper !== funcName) {
+            throw new OracleError('PLS-00113', `END identifier '${endId.upper}' must match '${funcName}'`);
+          }
+        }
+        if (peek() && peek().type === 'SEMI') consume(';');
+        if (peek()) {
+          throw new OracleError('PLS-00103', `Encountered the symbol "${peek().raw}" after END`);
+        }
+      } else {
+        if (peek() && peek().type !== 'SEMI') consume();
+        consume(';');
+      }
+      return { type: 'BLOCK', decls: [], stmts, handlers };
+    };
+
+    const parseStmtList = (stopKeywords) => {
+      const list = [];
+      while (peek()) {
+        if (stopKeywords.has(peek().upper)) break;
+        list.push(parseStmt());
+      }
+      return list;
+    };
+
+    const parseStmt = () => {
+      const tok = peek();
+      if (!tok) throw new OracleError('PLS-00103', 'Unexpected end of PL/SQL block');
+
+      if (tok.upper === 'NULL') {
+        consume('NULL');
+        consume(';');
+        return { type: 'NULL' };
+      }
+
+      if (tok.upper === 'RETURN') {
+        consume('RETURN');
+        if (!peek() || peek().type === 'SEMI') {
+          throw new OracleError('PLS-00503', 'A RETURN statement must contain an expression');
+        }
+        const expr = readUntilTopKeywords(new Set([';']));
+        consume(';');
+        return { type: 'RETURN', expr };
+      }
+
+      if (tok.upper === 'EXIT' || tok.upper === 'CONTINUE') {
+        const kw = consume().upper;
+        let cond = null;
+        if (peek() && peek().upper === 'WHEN') {
+          consume('WHEN');
+          cond = readUntilTopKeywords(new Set([';']));
+        }
+        consume(';');
+        return { type: kw, cond };
+      }
+
+      if (tok.upper === 'IF') {
+        consume('IF');
+        const branches = [];
+        const cond0 = readUntilTopKeywords(new Set(['THEN']));
+        consume('THEN');
+        branches.push({ cond: cond0, stmts: parseStmtList(new Set(['ELSIF', 'ELSE', 'END'])) });
+        while (peek() && peek().upper === 'ELSIF') {
+          consume('ELSIF');
+          const c = readUntilTopKeywords(new Set(['THEN']));
+          consume('THEN');
+          branches.push({ cond: c, stmts: parseStmtList(new Set(['ELSIF', 'ELSE', 'END'])) });
+        }
+        let elseStmts = [];
+        if (peek() && peek().upper === 'ELSE') {
+          consume('ELSE');
+          elseStmts = parseStmtList(new Set(['END']));
+        }
+        consume('END');
+        consume('IF');
+        consume(';');
+        return { type: 'IF', branches, elseStmts };
+      }
+
+      if (tok.upper === 'CASE') {
+        consume('CASE');
+        let selector = null;
+        if (peek() && peek().upper !== 'WHEN') {
+          selector = readUntilTopKeywords(new Set(['WHEN']));
+        }
+        const branches = [];
+        while (peek() && peek().upper === 'WHEN') {
+          consume('WHEN');
+          const whenExpr = readUntilTopKeywords(new Set(['THEN']));
+          consume('THEN');
+          branches.push({ whenExpr, stmts: parseStmtList(new Set(['WHEN', 'ELSE', 'END'])) });
+        }
+        if (branches.length === 0) {
+          throw new OracleError('PLS-00103', 'Expected WHEN inside CASE statement');
+        }
+        let elseStmts = [];
+        if (peek() && peek().upper === 'ELSE') {
+          consume('ELSE');
+          elseStmts = parseStmtList(new Set(['END']));
+        }
+        consume('END');
+        consume('CASE');
+        consume(';');
+        return { type: 'CASE', selector, branches, elseStmts };
+      }
+
+      if (tok.upper === 'LOOP') {
+        consume('LOOP');
+        const stmts = parseStmtList(new Set(['END']));
+        consume('END');
+        consume('LOOP');
+        consume(';');
+        return { type: 'LOOP', stmts };
+      }
+
+      if (tok.upper === 'WHILE') {
+        consume('WHILE');
+        const cond = readUntilTopKeywords(new Set(['LOOP']));
+        consume('LOOP');
+        const stmts = parseStmtList(new Set(['END']));
+        consume('END');
+        consume('LOOP');
+        consume(';');
+        return { type: 'WHILE', cond, stmts };
+      }
+
+      if (tok.upper === 'FOR') {
+        consume('FOR');
+        const iterTok = consume();
+        consume('IN');
+        let reverse = false;
+        if (peek() && peek().upper === 'REVERSE') {
+          consume('REVERSE');
+          reverse = true;
+        }
+        const lowExpr = readUntilTopKeywords(new Set(['..']));
+        consume('..');
+        const highExpr = readUntilTopKeywords(new Set(['LOOP']));
+        consume('LOOP');
+        const stmts = parseStmtList(new Set(['END']));
+        consume('END');
+        consume('LOOP');
+        consume(';');
+        return { type: 'FOR', iterVar: iterTok.upper, reverse, lowExpr, highExpr, stmts };
+      }
+
+      if (tok.upper === 'BEGIN') {
+        return parseBlock(false);
+      }
+
+      if (tok.upper === 'SELECT') {
+        const stmtText = readUntilTopKeywords(new Set([';']));
+        consume(';');
+        const intoIdx = this.findTopLevelKeywordIndex(stmtText, /^INTO\b/i);
+        if (intoIdx === -1) {
+          throw new OracleError('PLS-00428', 'an INTO clause is expected in this SELECT statement');
+        }
+        const selectPart = stmtText.slice(0, intoIdx).trim();
+        const afterInto = stmtText.slice(intoIdx + 4).trim();
+        const fromIdx = this.findTopLevelKeywordIndex(afterInto, /^FROM\b/i);
+        const targetPart = (fromIdx === -1 ? afterInto : afterInto.slice(0, fromIdx)).trim();
+        const restSql = fromIdx === -1 ? '' : afterInto.slice(fromIdx).trim();
+        const targets = this.splitCommaExpressions(targetPart).map(t => t.trim().toUpperCase());
+        const rewrittenSql = `${selectPart}${restSql ? ' ' + restSql : ''}`;
+        return { type: 'SELECT_INTO', selectSql: rewrittenSql, targets };
+      }
+
+      if (tok.type === 'WORD' || tok.type === 'IDENT_Q') {
+        const targetTok = consume();
+        const nextTok = peek();
+        if (!nextTok || nextTok.type !== 'ASSIGN') {
+          throw new OracleError('PLS-00103', `Encountered the symbol "${nextTok ? nextTok.raw : 'EOF'}" when expecting ":="`);
+        }
+        consume(':=');
+        const expr = readUntilTopKeywords(new Set([';']));
+        consume(';');
+        return { type: 'ASSIGN', target: targetTok.upper, expr };
+      }
+
+      throw new OracleError('PLS-00103', `Encountered the symbol "${tok.raw}"`);
+    };
+
+    return parseBlock(true);
+  }
+
+  executeStoredFunction(fnDef, argsStr, callerRow = null) {
+    if (this._plsqlCallDepth >= 200) {
+      throw new OracleError('ORA-00036', 'maximum number of recursive SQL levels (200) exceeded');
+    }
+
+    if (fnDef.params.some(p => p.mode !== 'IN')) {
+      throw new OracleError('ORA-06572', `Function ${fnDef.name} has out arguments`);
+    }
+
+    const rawArgs = argsStr && argsStr.trim() ? this.splitCommaExpressions(argsStr) : [];
+    const boundArgs = new Array(fnDef.params.length).fill(undefined);
+    let seenNamed = false;
+
+    for (let idx = 0; idx < rawArgs.length; idx++) {
+      const argText = rawArgs[idx].trim();
+      const arrowIdx = this.findTopLevelKeywordIndex(argText, /^=>/);
+      // findTopLevelKeywordIndex checks identifier boundary, scan '=>' manually outside quotes/parens
+      let namedMatch = null;
+      let d = 0, inS = false, inD = false;
+      for (let c = 0; c < argText.length - 1; c++) {
+        const ch = argText[c];
+        if (ch === "'" && !inD) { if (inS && argText[c + 1] === "'") c++; else inS = !inS; continue; }
+        if (ch === '"' && !inS) { inD = !inD; continue; }
+        if (inS || inD) continue;
+        if (ch === '(') d++;
+        else if (ch === ')' && d > 0) d--;
+        else if (d === 0 && argText[c] === '=' && argText[c + 1] === '>') {
+          namedMatch = {
+            name: argText.slice(0, c).trim().replace(/^"|"$/g, '').toUpperCase(),
+            expr: argText.slice(c + 2).trim()
+          };
+          break;
+        }
+      }
+
+      if (namedMatch) {
+        seenNamed = true;
+        const pIdx = fnDef.params.findIndex(p => p.name === namedMatch.name);
+        if (pIdx === -1) {
+          throw new OracleError('ORA-06553', `PLS-306: wrong number or types of arguments in call to '${fnDef.name}'`);
+        }
+        boundArgs[pIdx] = this.evaluateExpressionWithMeta(namedMatch.expr, callerRow);
+      } else {
+        if (seenNamed) {
+          throw new OracleError('ORA-06553', `PLS-312: a positional parameter association may not follow a named association`);
+        }
+        if (idx >= fnDef.params.length) {
+          throw new OracleError('ORA-06553', `PLS-306: wrong number or types of arguments in call to '${fnDef.name}'`);
+        }
+        boundArgs[idx] = this.evaluateExpressionWithMeta(argText, callerRow);
+      }
+    }
+
+    const env = {};
+    const envMeta = {};
+    const makeEnvRow = () => {
+      const r = { ...env };
+      Object.defineProperty(r, '__plsqlMeta', { value: envMeta, enumerable: false, configurable: true });
+      return r;
+    };
+    const setVar = (name, valMeta, declInfo = null) => {
+      const upper = name.toUpperCase();
+      if (declInfo && declInfo.notNull && (valMeta.value === null || valMeta.value === undefined)) {
+        throw new OracleError('ORA-06502', 'PL/SQL: numeric or value error: NULL value cannot be assigned to NOT NULL variable');
+      }
+      env[upper] = valMeta.value;
+      envMeta[upper] = valMeta;
+    };
+
+    for (let i = 0; i < fnDef.params.length; i++) {
+      const p = fnDef.params[i];
+      let argMeta = boundArgs[i];
+      if (argMeta === undefined) {
+        if (p.defaultExpr !== null) {
+          argMeta = this.evaluateExpressionWithMeta(p.defaultExpr, makeEnvRow());
+        } else {
+          throw new OracleError('ORA-06553', `PLS-306: wrong number or types of arguments in call to '${fnDef.name}'`);
+        }
+      }
+      setVar(p.name, argMeta);
+    }
+
+    const varMetaMap = new Map();
+    for (const p of fnDef.params) {
+      varMetaMap.set(p.name, { isConstant: p.mode === 'IN', notNull: false, type: p.type, isParam: true });
+    }
+    for (const d of fnDef.decls || []) {
+      varMetaMap.set(d.name, { isConstant: d.isConstant, notNull: d.notNull, type: d.type, isParam: false });
+      const initMeta = d.defaultExpr !== null
+        ? this.evaluateExpressionWithMeta(d.defaultExpr, makeEnvRow())
+        : { value: null, isDate: false, dateObj: null, hasTime: false };
+      setVar(d.name, initMeta, d);
+    }
+
+    const matchException = (err, handlerNames) => {
+      if (handlerNames.includes('OTHERS')) return true;
+      const code = (err instanceof OracleError) ? err.code : '';
+      const map = {
+        NO_DATA_FOUND: 'ORA-01403',
+        TOO_MANY_ROWS: 'ORA-01422',
+        ZERO_DIVIDE: 'ORA-01476',
+        DUP_VAL_ON_INDEX: 'ORA-00001'
+      };
+      for (const h of handlerNames) {
+        if (h === 'VALUE_ERROR' && (code === 'ORA-06502' || code === 'ORA-01722')) return true;
+        if (map[h] && map[h] === code) return true;
+      }
+      return false;
+    };
+
+    let loopOps = 0;
+    const MAX_LOOP_ITERS = 10000;
+
+    const runStmts = (stmts) => {
+      for (const stmt of stmts) {
+        if (stmt.type === 'NULL') continue;
+
+        if (stmt.type === 'RETURN') {
+          const retMeta = this.evaluateExpressionWithMeta(stmt.expr, makeEnvRow());
+          return { kind: 'RETURN', meta: retMeta };
+        }
+
+        if (stmt.type === 'EXIT' || stmt.type === 'CONTINUE') {
+          if (!stmt.cond || this.evalLogicalExpression(stmt.cond, makeEnvRow())) {
+            return { kind: stmt.type };
+          }
+          continue;
+        }
+
+        if (stmt.type === 'ASSIGN') {
+          const vInfo = varMetaMap.get(stmt.target);
+          if (!vInfo) {
+            throw new OracleError('PLS-00201', `identifier '${stmt.target}' must be declared`);
+          }
+          if (vInfo.isConstant) {
+            throw new OracleError('PLS-00363', `expression '${stmt.target}' cannot be used as an assignment target`);
+          }
+          const valMeta = this.evaluateExpressionWithMeta(stmt.expr, makeEnvRow());
+          setVar(stmt.target, valMeta, vInfo);
+          continue;
+        }
+
+        if (stmt.type === 'IF') {
+          let executed = false;
+          for (const br of stmt.branches) {
+            if (this.evalLogicalExpression(br.cond, makeEnvRow())) {
+              executed = true;
+              const sig = runStmts(br.stmts);
+              if (sig) return sig;
+              break;
+            }
+          }
+          if (!executed && stmt.elseStmts.length > 0) {
+            const sig = runStmts(stmt.elseStmts);
+            if (sig) return sig;
+          }
+          continue;
+        }
+
+        if (stmt.type === 'CASE') {
+          let executed = false;
+          const selVal = stmt.selector !== null ? this.evaluateExpression(stmt.selector, makeEnvRow()) : null;
+          for (const br of stmt.branches) {
+            const condMatch = stmt.selector !== null
+              ? (this.evaluateExpression(br.whenExpr, makeEnvRow()) == selVal && selVal !== null)
+              : this.evalLogicalExpression(br.whenExpr, makeEnvRow());
+            if (condMatch) {
+              executed = true;
+              const sig = runStmts(br.stmts);
+              if (sig) return sig;
+              break;
+            }
+          }
+          if (!executed && stmt.elseStmts.length > 0) {
+            const sig = runStmts(stmt.elseStmts);
+            if (sig) return sig;
+          }
+          continue;
+        }
+
+        if (stmt.type === 'LOOP' || stmt.type === 'WHILE') {
+          while (true) {
+            if (++loopOps > MAX_LOOP_ITERS) {
+              throw new OracleError('ORA-01013', 'PL/SQL loop exceeded maximum iteration limit (10000)');
+            }
+            if (stmt.type === 'WHILE' && !this.evalLogicalExpression(stmt.cond, makeEnvRow())) break;
+            const sig = runStmts(stmt.stmts);
+            if (sig) {
+              if (sig.kind === 'RETURN') return sig;
+              if (sig.kind === 'EXIT') break;
+              if (sig.kind === 'CONTINUE') continue;
+            }
+          }
+          continue;
+        }
+
+        if (stmt.type === 'FOR') {
+          const lowVal = this.toOracleNumber(this.evaluateExpression(stmt.lowExpr, makeEnvRow()));
+          const highVal = this.toOracleNumber(this.evaluateExpression(stmt.highExpr, makeEnvRow()));
+          const prevVal = env[stmt.iterVar];
+          const prevMeta = envMeta[stmt.iterVar];
+          const prevInfo = varMetaMap.get(stmt.iterVar);
+          varMetaMap.set(stmt.iterVar, { isConstant: true, notNull: true, type: 'INTEGER', isParam: false });
+          try {
+            const step = stmt.reverse ? -1 : 1;
+            const start = stmt.reverse ? Math.trunc(highVal) : Math.trunc(lowVal);
+            const end = stmt.reverse ? Math.trunc(lowVal) : Math.trunc(highVal);
+            for (let k = start; stmt.reverse ? k >= end : k <= end; k += step) {
+              if (++loopOps > MAX_LOOP_ITERS) {
+                throw new OracleError('ORA-01013', 'PL/SQL loop exceeded maximum iteration limit (10000)');
+              }
+              env[stmt.iterVar] = k;
+              envMeta[stmt.iterVar] = { value: k, isDate: false, dateObj: null, hasTime: false };
+              const sig = runStmts(stmt.stmts);
+              if (sig) {
+                if (sig.kind === 'RETURN') return sig;
+                if (sig.kind === 'EXIT') break;
+                if (sig.kind === 'CONTINUE') continue;
+              }
+            }
+          } finally {
+            if (prevInfo !== undefined) {
+              varMetaMap.set(stmt.iterVar, prevInfo);
+              env[stmt.iterVar] = prevVal;
+              envMeta[stmt.iterVar] = prevMeta;
+            } else {
+              varMetaMap.delete(stmt.iterVar);
+              delete env[stmt.iterVar];
+              delete envMeta[stmt.iterVar];
+            }
+          }
+          continue;
+        }
+
+        if (stmt.type === 'SELECT_INTO') {
+          const res = this.execSelect(stmt.selectSql, makeEnvRow());
+          if (res.rows.length === 0) {
+            throw new OracleError('ORA-01403', 'no data found');
+          }
+          if (res.rows.length > 1) {
+            throw new OracleError('ORA-01422', 'exact fetch returns more than requested number of rows');
+          }
+          if (stmt.targets.length !== res.columns.length) {
+            throw new OracleError(stmt.targets.length < res.columns.length ? 'ORA-00913' : 'ORA-00947', 'SELECT INTO column count mismatch');
+          }
+          const rowVals = res.rowArrays ? res.rowArrays[0] : res.columns.map(c => res.rows[0][c]);
+          for (let t = 0; t < stmt.targets.length; t++) {
+            const vInfo = varMetaMap.get(stmt.targets[t]);
+            if (!vInfo) throw new OracleError('PLS-00201', `identifier '${stmt.targets[t]}' must be declared`);
+            if (vInfo.isConstant) throw new OracleError('PLS-00363', `expression '${stmt.targets[t]}' cannot be used as an assignment target`);
+            const v = rowVals[t];
+            const dObj = (typeof v === 'string' && /^\d{1,2}-[A-Za-z]{3}-\d{2,4}/.test(v)) ? this.parseOracleDate(v) : null;
+            setVar(stmt.targets[t], { value: v, isDate: Boolean(dObj), dateObj: dObj, hasTime: Boolean(dObj && this.hasTimeComponent(v)) }, vInfo);
+          }
+          continue;
+        }
+
+        if (stmt.type === 'BLOCK') {
+          const sig = runBlock(stmt);
+          if (sig) return sig;
+        }
+      }
+      return null;
+    };
+
+    const runBlock = (blk) => {
+      try {
+        return runStmts(blk.stmts);
+      } catch (err) {
+        if (blk.handlers && blk.handlers.length > 0) {
+          for (const h of blk.handlers) {
+            if (matchException(err, h.exceptions)) {
+              return runStmts(h.stmts);
+            }
+          }
+        }
+        throw err;
+      }
+    };
+
+    this._plsqlCallDepth++;
+    try {
+      const sig = runBlock(fnDef.ast);
+      if (!sig || sig.kind !== 'RETURN') {
+        throw new OracleError('ORA-06503', 'PL/SQL: Function returned without value');
+      }
+      const resMeta = sig.meta;
+      if (resMeta.value === null || resMeta.value === undefined) {
+        return { value: null, isDate: false, dateObj: null, hasTime: false };
+      }
+      const retGroup = this.mapOracleTypeGroup(fnDef.returnType);
+      if (retGroup === 'NUMBER') {
+        const n = Number(resMeta.value);
+        if (isNaN(n)) {
+          throw new OracleError('ORA-06502', 'PL/SQL: numeric or value error: character to number conversion error');
+        }
+        const finalNum = /^(?:INTEGER|INT|SMALLINT|PLS_INTEGER|BINARY_INTEGER)\b/.test(fnDef.returnType)
+          ? Math.round(n)
+          : this.cleanNumber(n);
+        return { value: finalNum, isDate: false, dateObj: null, hasTime: false };
+      }
+      if (retGroup === 'CHAR') {
+        return { value: String(resMeta.value), isDate: false, dateObj: null, hasTime: false };
+      }
+      if (retGroup === 'DATE') {
+        if (resMeta.isDate && resMeta.dateObj) return resMeta;
+        const parsed = this.parseOracleDate(resMeta.value);
+        if (!parsed) throw new OracleError('ORA-01858', 'a non-numeric character was found where a numeric was expected');
+        const hasTime = fnDef.returnType.startsWith('TIMESTAMP') || this.hasTimeComponent(resMeta.value);
+        return {
+          value: hasTime ? this.formatCurrentTimestamp(fnDef.returnType.includes('TIME ZONE'), parsed) : this.formatCurrentDate(parsed),
+          isDate: true,
+          dateObj: parsed,
+          hasTime
+        };
+      }
+      return resMeta;
+    } finally {
+      this._plsqlCallDepth--;
+    }
+  }
+
   splitColumnDefs(str) {
     const trimmed = str.trim();
     if (trimmed.startsWith(',')) {
@@ -2421,6 +3494,21 @@ export class OracleDatabase {
       delete this.db.views[viewName];
       this.notifyChange();
       return { type: 'DDL', command: sql, message: 'View dropped.' };
+    }
+
+    const dropFnMatch = clean.match(/^DROP\s+FUNCTION\s+(?:([a-zA-Z0-9_$#]+)\.)?([a-zA-Z0-9_$#]+)\s*$/i);
+    if (dropFnMatch) {
+      const fnName = dropFnMatch[2].toUpperCase();
+      const funcs = this.getFunctions();
+      if (!funcs[fnName]) {
+        throw new OracleError('ORA-04043', `object ${fnName} does not exist`);
+      }
+      delete funcs[fnName];
+      if (this.db.functions && this.db.functions[fnName]) {
+        delete this.db.functions[fnName];
+      }
+      this.notifyChange();
+      return { type: 'DDL', command: sql, message: 'Function dropped.' };
     }
 
     const dropDbMatch = clean.match(/^DROP\s+DATABASE\s+([a-zA-Z0-9_$#]+)/i);
@@ -4449,8 +5537,17 @@ export class OracleDatabase {
     if (/^(?:TO_CHAR|UPPER|LOWER|INITCAP|TRIM|LTRIM|RTRIM|SUBSTR|CONCAT|LPAD|RPAD|REPLACE)\s*\(/i.test(expr)) return 'CHAR';
     if (/^(?:TO_NUMBER|COUNT|SUM|AVG|LENGTH|INSTR|ABS|MOD|CEIL|FLOOR|SQRT|POWER|SIGN|MONTHS_BETWEEN)\s*\(/i.test(expr)) return 'NUMBER';
     if (/^(?:TO_DATE|TO_TIMESTAMP|ADD_MONTHS|NEXT_DAY|LAST_DAY)\s*\(/i.test(expr)) return 'DATE';
+    const fnHead = expr.match(/^([a-zA-Z_][a-zA-Z0-9_$#]*)\s*\(/);
+    if (fnHead) {
+      const uFn = this.getFunction(fnHead[1]);
+      if (uFn) return this.mapOracleTypeGroup(uFn.returnType);
+    }
     const upper = expr.toUpperCase();
     if (schemaTypeMap[upper]) return schemaTypeMap[upper];
+    if (/^[A-Z_][A-Z0-9_$#]*$/.test(expr)) {
+      const uFn0 = this.getFunction(upper);
+      if (uFn0) return this.mapOracleTypeGroup(uFn0.returnType);
+    }
     if (/^[A-Z_][A-Z0-9_$#]*\.[A-Z_][A-Z0-9_$#]*$/i.test(expr)) {
       const colOnly = upper.split('.')[1];
       if (schemaTypeMap[colOnly]) return schemaTypeMap[colOnly];
@@ -6491,6 +7588,11 @@ export class OracleDatabase {
           }
         }
       }
+
+      const userFn = this.getFunction(fn);
+      if (userFn) {
+        return this.executeStoredFunction(userFn, argsStr, row);
+      }
     }
 
     // 7. Date & session pseudo-columns / keywords
@@ -6558,6 +7660,10 @@ export class OracleDatabase {
       return meta(val);
     };
 
+    if (row && row.__plsqlMeta && row.__plsqlMeta[colUpper]) {
+      return row.__plsqlMeta[colUpper];
+    }
+
     if (row && row[colUpper] !== undefined) {
       return resolveColMeta(row[colUpper]);
     }
@@ -6584,8 +7690,14 @@ export class OracleDatabase {
       throw new OracleError('ORA-00904', `"${fnName}": invalid identifier`);
     }
 
-    if (/^[a-zA-Z0-9_$#.]+$/.test(trimmed) && row && Object.keys(row).length > 0) {
-      throw new OracleError('ORA-00904', `"${colUpper}": invalid identifier`);
+    if (/^[a-zA-Z0-9_$#.]+$/.test(trimmed)) {
+      const zeroArgFn = !colUpper.includes('.') ? this.getFunction(colUpper) : null;
+      if (zeroArgFn && (!row || !Object.prototype.hasOwnProperty.call(row, colUpper))) {
+        return this.executeStoredFunction(zeroArgFn, '', row);
+      }
+      if (row && Object.keys(row).length > 0) {
+        throw new OracleError('ORA-00904', `"${colUpper}": invalid identifier`);
+      }
     }
 
     return meta(trimmed);
@@ -6763,7 +7875,7 @@ export class OracleDatabase {
       return isNot ? !match : match;
     }
 
-    const opMatch = trimmed.match(/^([\s\S]+?)\s*(<=|>=|!=|<>|=|<|>)\s*([\s\S]+)$/);
+    const opMatch = trimmed.match(/^([\s\S]+?)\s*(<=|>=|!=|<>|\^=|~=|=|<|>)\s*([\s\S]+)$/);
     if (opMatch) {
       const leftVal = this.evaluateExpression(opMatch[1], row);
       const op = opMatch[2];
@@ -6776,7 +7888,9 @@ export class OracleDatabase {
       switch (op) {
         case '=': return leftVal == rightVal;
         case '!=':
-        case '<>': return leftVal != rightVal;
+        case '<>':
+        case '^=':
+        case '~=': return leftVal != rightVal;
         case '<': return leftVal < rightVal;
         case '<=': return leftVal <= rightVal;
         case '>': return leftVal > rightVal;

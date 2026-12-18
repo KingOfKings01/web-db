@@ -55,6 +55,9 @@
     'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'IS NULL', 'IS NOT NULL',
     'PRIMARY KEY', 'FOREIGN KEY', 'REFERENCES', 'CHECK', 'UNIQUE', 'DEFAULT',
     'UNION', 'ALL', 'INTERSECT', 'MINUS', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'WORK',
+    'FUNCTION', 'REPLACE', 'RETURN', 'IS', 'BEGIN', 'IF', 'ELSIF', 'LOOP', 'WHILE', 'FOR',
+    'EXIT', 'CONTINUE', 'EXCEPTION', 'DETERMINISTIC', 'CONSTANT',
+    'USER_OBJECTS', 'USER_PROCEDURES', 'USER_SOURCE',
     'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXISTS',
     'START WITH', 'CONNECT BY', 'PRIOR',
     'SHOW', 'CON_NAME', 'CONTAINER', 'USER', 'IDENTIFIED', 'BY', 'PASSWORD',
@@ -216,6 +219,57 @@
     let previousLineNumber = 0;
     let currentStatementKind = null;
     let parenDepth = 0;
+    let inPlSqlBlock = false;
+    let plSqlHasBegin = false;
+    let plSqlStack = [];
+
+    function advancePlSqlDiagStack(fragment) {
+      let inS = false;
+      let inD = false;
+      const words = [];
+      for (let i = 0; i < fragment.length; i++) {
+        const ch = fragment[i];
+        if (ch === "'" && !inD) {
+          if (inS && fragment[i + 1] === "'") i++;
+          else inS = !inS;
+          continue;
+        }
+        if (ch === '"' && !inS) {
+          inD = !inD;
+          continue;
+        }
+        if (inS || inD) continue;
+        if (/[a-zA-Z_]/.test(ch)) {
+          const prevCh = i > 0 ? fragment[i - 1] : '';
+          const m = fragment.slice(i).match(/^[a-zA-Z_][a-zA-Z0-9_$#]*/);
+          if (m) {
+            if (prevCh !== '.') words.push(m[0].toUpperCase());
+            i += m[0].length - 1;
+          }
+        }
+      }
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        if (word === 'BEGIN') {
+          plSqlStack.push('BEGIN');
+          plSqlHasBegin = true;
+        } else if (word === 'IF') {
+          plSqlStack.push('IF');
+        } else if (word === 'LOOP') {
+          plSqlStack.push('LOOP');
+        } else if (word === 'CASE') {
+          plSqlStack.push('CASE');
+        } else if (word === 'END') {
+          const nextW = words[w + 1];
+          if (nextW === 'IF' || nextW === 'LOOP' || nextW === 'CASE') {
+            if (plSqlStack[plSqlStack.length - 1] === nextW) plSqlStack.pop();
+            w++;
+          } else if (plSqlStack.length > 0) {
+            plSqlStack.pop();
+          }
+        }
+      }
+    }
 
     function countParenDelta(lineText) {
       let delta = 0;
@@ -254,13 +308,32 @@
       const code = line.replace(/--.*$/, '').trim();
       if (!code) continue;
 
+      if (code === '/') {
+        if (inPlSqlBlock) {
+          previousCodeLine = null;
+          previousLineNumber = 0;
+          currentStatementKind = null;
+          parenDepth = 0;
+          inPlSqlBlock = false;
+          plSqlHasBegin = false;
+          plSqlStack = [];
+        }
+        continue;
+      }
+
       const isSelectContinuation =
         /^SELECT\b/i.test(code) &&
         (parenDepth > 0 || currentStatementKind === 'INSERT' || currentStatementKind === 'WITH' || currentStatementKind === 'CREATE');
 
-      if (parenDepth === 0 && statementStart.test(code) && previousCodeLine && !previousCodeLine.endsWith(';') &&
+      if (!inPlSqlBlock && parenDepth === 0 && statementStart.test(code) && previousCodeLine && !previousCodeLine.endsWith(';') &&
           !continuationEnd.test(previousCodeLine) && !sqlPlusCmd.test(previousCodeLine) && !isSelectContinuation) {
         addMissingSemicolon(previousLineNumber, 'Missing semicolon before the next SQL statement.');
+      }
+
+      if (!inPlSqlBlock && !currentStatementKind && /^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(code)) {
+        inPlSqlBlock = true;
+        plSqlHasBegin = false;
+        plSqlStack = [];
       }
 
       if (!currentStatementKind) {
@@ -270,7 +343,21 @@
 
       parenDepth = Math.max(0, parenDepth + countParenDelta(line));
 
-      if (code.endsWith(';') || sqlPlusCmd.test(code)) {
+      if (inPlSqlBlock) {
+        advancePlSqlDiagStack(code);
+        if (code.endsWith(';') && plSqlHasBegin && plSqlStack.length === 0) {
+          previousCodeLine = null;
+          previousLineNumber = 0;
+          currentStatementKind = null;
+          parenDepth = 0;
+          inPlSqlBlock = false;
+          plSqlHasBegin = false;
+          plSqlStack = [];
+        } else {
+          previousCodeLine = code;
+          previousLineNumber = index + 1;
+        }
+      } else if (code.endsWith(';') || sqlPlusCmd.test(code)) {
         previousCodeLine = null;
         previousLineNumber = 0;
         currentStatementKind = null;
